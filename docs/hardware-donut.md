@@ -12,7 +12,7 @@ The Echo Input (`cupcake`) is this board without a speaker, and runs the same im
 
 | Item | Value |
 |---|---|
-| Model (on the label) | D9N29T (2018). **Not** the 2019 refresh (`crumpet`, C78MP8) or the model with a clock (`doebrite`) |
+| Model (on the label) | D9N29T (2018). **Not** the 2019 refresh (C78MP8, [`crumpet`](hardware-crumpet.md)) or the model with a clock (`doebrite`) |
 | Fire OS `ro.product.device` / `ro.product.model` | `donut_puffin` / `AEODN` |
 | `/proc/idme/device_type_id` | `A32DOYMUN6DTXA` (what the installer and `update-boot.py` go by) |
 | USB ids | BROM `0e8d:0003`, preloader `0e8d:2000`, TWRP `18d1:4ee2`, Fire OS adb `0e8d:201c`, TECHO5's console `1d6b:0104` |
@@ -94,14 +94,19 @@ and Fire OS's own 2.6 send 0 and join. TECHO5 ships Alpine's 2.11 with that one 
 ## Bluetooth
 
 `btmtksdio.ko` (Amazon's) gives a raw H4 device, `/dev/stpbt`. The stock kernel has no Bluetooth stack
-at all, so TECHO5 builds one as modules for it: `bluetooth.ko`, `hci_vhci.ko` and `cmac.ko`
+at all, so TECHO5 builds one as modules for it: `bluetooth.ko`, `hci_vhci.ko`, `rfcomm.ko` (the Echo Wall Clock's link) and `cmac.ko`
 (`tools/linux/build-bt-modules.sh`). The kernel checks only a module's version string, so modules built
 from source of the same version load into it.
 
 Amazon hasn't published the Dot 3's kernel source. The Echo Input's (Echo_Input_src-6.5.4.7) is the
-same 4.4.22 MT8516 tree. It lacks the Bluetooth sources, which come unchanged from mainline 4.4.22,
-listed in `tools/linux/bt-modules/added-from-4.4.22.txt`. Each release carries the complete source the
-modules were built from (`techo5-donut-bt-modules-source.tar.xz`).
+same 4.4.22 MT8516 tree. It lacks some sources, which come unchanged from mainline 4.4.22, listed in
+`tools/linux/bt-modules/added-from-4.4.22.txt`. Each release carries the complete source the modules
+were built from (`techo5-donut-bt-modules-source.tar.xz`).
+
+The Bluetooth code itself is newer than the kernel. 4.4.22 is from 2016 and has none of the security
+fixes since. So it comes from the Civil Infrastructure Platform's 4.4 (`v4.4.302-cip116`, November 2026),
+which kernel.org still maintains. The build pins the exact version. To update it, change `CIP_TAG` and
+`CIP_COMMIT` in the script.
 
 On top, the same stack as the Dot 2: `btbridge` puts `/dev/stpbt` behind `hci0`, with BlueZ and
 bluez-alsa. The daemon's Home Assistant Bluetooth proxy runs on `hci0` alongside them. The boot script

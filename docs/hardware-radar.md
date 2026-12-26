@@ -3,7 +3,7 @@
 The Echo (2nd Generation) is a biscuit (the Echo Dot 2, [hardware.md](hardware.md)) in a bigger
 cabinet: the same SoC, partition table and boot chain, a woofer and tweeter behind an external amp, and
 no USB port on the outside. **Status: supported, tested on one unit so far.** Install steps are in
-the [README](../README.md#echo-2nd-gen). This page collects what has been found on it.
+[the install guide](install-radar.md). This page collects what has been found on it.
 
 The tables are read off the first unit on 2026-10-16 (TWRP, read only) unless a line names another
 source. Per-unit values (serials, MAC addresses, calibrations) are not recorded here.
@@ -24,8 +24,7 @@ Tested on one unit, 2026-10-16, on the radar kernel below:
   Dot's.
 - Light sensor: the `tsl2540` is found.
 
-Not yet: the vendor's speaker tuning files (`audio-algorithms/`, below) are not used. It plays
-without them.
+The speaker uses the vendor's tuning files (`audio-algorithms/`, below), read from the unit.
 
 ## Identity
 
@@ -73,6 +72,10 @@ without them.
   adds: `EQ_<n>.cfg` (one per volume step), `ParametricEQ.cfg`, `MBCL.cfg` and
   their VOIP variants, `UserEQ.cfg`.
 
+`boot.sh` looks for a whole Fire OS on `system_b` first, then on `system_a`, then for the same files on a
+partition without the `system/` folder. One unit had that on `system_b`, with its Wi-Fi firmware in
+`etc/firmware` ([#178](https://github.com/HuskerMinion/techo5-dot/issues/178)).
+
 ## Partitions
 
 The same 16 partitions as biscuit, with the same sizes, `userdata` included (see
@@ -105,7 +108,7 @@ with an older release a radar keeps its own kernel.
 Echo 2nd gen too. `tools/linux/build-kernel-61.sh` builds it at a pinned commit with its
 `mt8163_arm32_defconfig` and `tools/linux/kernel-61-radar.fragment` (what TECHO5 needs on top: 32 MMC
 minors so the partition numbers match, eventfd and friends for Go, the firewall's netfilter matches,
-`hci_vhci`, `uhid`, zram). Releases carry it as `techo5-dot-kernel-61-radar.zImage-dtb`. It's opt-in:
+`hci_vhci`, `uhid`, zram, and seccomp for the sandbox "Alexa (Amazon's engine)" runs in). Releases carry it as `techo5-dot-kernel-61-radar.zImage-dtb`. It's opt-in:
 
 ```
 python3 tools/install-dot.py --linux-61                                  # a new install

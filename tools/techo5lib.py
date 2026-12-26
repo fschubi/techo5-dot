@@ -52,6 +52,37 @@ def note(what):
     print('   ' + what, flush=True)
 
 
+def check_ssh_identity(identity, pub, otherwise='give the matching one with --identity'):
+    """Stops unless ssh can use this private key without asking, and it belongs to the public key. The
+    push to the unit cannot ask for a passphrase and says only "Permission denied", after the flash."""
+    def same(line):
+        return line.split()[:2] == pub.split()[:2]
+    try:
+        r = subprocess.run(['ssh-keygen', '-y', '-P', '', '-f', identity], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return  # no ssh-keygen here to ask
+    if r.returncode == 0:
+        if not same(r.stdout.decode('utf-8', 'replace')):
+            fail('%s is not the private key of the public key given; %s' % (identity, otherwise))
+        return
+    try:
+        held = subprocess.run(['ssh-add', '-L'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=20).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.TimeoutExpired):
+        held = ''
+    if any(same(line) for line in held.splitlines()):
+        return
+    said = r.stderr.decode('utf-8', 'replace')
+    if 'bad permissions' in said or 'UNPROTECTED' in said:
+        fail('ssh refuses %s because others on this computer can read it; make it yours alone '
+             '(chmod 600 on Linux and macOS) and start again' % identity)
+    if 'passphrase' in said:
+        fail('%s has a passphrase, and the copy to the unit cannot ask for it; load it first with ssh-add, '
+             'or make a key without one (ssh-keygen -t ed25519) and give that as --ssh-key' % identity)
+    fail('ssh cannot use %s: %s' % (identity, (said.strip().splitlines() or ['no reason given'])[-1]))
+
+
 def run_main(fn):
     """Runs a tool's main, turning a Fail into one line and exit status 1."""
     try:
@@ -279,6 +310,7 @@ class Release:
         # Checked before the manifest is parsed, the way the daemon's updater does it: until the release
         # key has vouched for them these are bytes off the network and nothing more.
         verify_manifest(raw, sig)
+        self.raw, self.sig = raw, sig           # as served, for a unit that checks the signature again itself
         note('release manifest signed by the project key')
         try:
             self.manifest = json.loads(raw.decode('utf-8'))
@@ -733,6 +765,113 @@ def ask_wifi(ssid):
     return wifi_conf(ssid, getpass.getpass("   Passphrase for '%s': " % ssid))
 
 
+WIFI_FROM_HELP = ('copy the Wi-Fi network from a TECHO5 device already on it, by its address, instead of typing the '
+                  'passphrase (needs SSH switched on there, with your key)')
+# Prints wlan0's wpa_supplicant file and which network it is on (the sign-in hotspot of a Dot 2 runs one of its
+# own on p2p0). The file holds the Wi-Fi key, so
+# what this answers is never printed, logged or kept.
+WIFI_FROM_SCRIPT = """for p in $(pidof wpa_supplicant); do
+  a=$(tr '\\0' '\\n' < /proc/$p/cmdline)
+  [ "$(echo "$a" | grep -A1 '^-i$' | tail -n 1)" = wlan0 ] || continue
+  f=$(echo "$a" | grep -A1 '^-c$' | tail -n 1); break
+done
+[ -s "$f" ] || f=/data/techo5-linux/wpa_supplicant.conf
+d=$(sed -n 's/^ctrl_interface=//p' "$f" | sed 's/^DIR=//; s/ .*//' | head -n 1)
+wpa_cli -p "${d:-/run/wpa}" -i wlan0 status 2>/dev/null | grep '^ssid='
+echo ==conf
+cat "$f"
+"""
+
+
+def wpa_text(s):
+    """The bytes behind wpa_supplicant's printed form of a name: \\xNN, \\\\, \\", \\e, \\n, \\r and \\t."""
+    plain = {b'n': b'\n', b'r': b'\r', b't': b'\t', b'e': b'\x1b'}
+    return re.sub(rb'\\(x[0-9a-fA-F]{2}|.)',
+                  lambda m: bytes([int(m.group(1)[1:], 16)]) if len(m.group(1)) == 3 else plain.get(m.group(1), m.group(1)),
+                  s.encode('utf-8', 'surrogateescape'), flags=re.S)
+
+
+def parse_wifi_from(text):
+    """(name in bytes, wifi.conf's lines) of the network a device is on, from WIFI_FROM_SCRIPT's answer.
+    The lines are None when the device has no key a Dot could use, and the name is None when it can't be told
+    which of several networks it is on."""
+    status, _, conf = ('\n' + text.replace('\r', '')).partition('\n==conf\n')
+    on = next((wpa_text(l[5:]) for l in status.split('\n') if len(l) > 5 and l.startswith('ssid=')), None)
+    nets = []
+    for block in re.findall(r'^[ \t]*network=\{[ \t]*\n(.*?)^[ \t]*\}', conf, re.M | re.S):
+        kv = dict(re.findall(r'^[ \t]*(\w+)=(.*?)[ \t]*$', block, re.M))
+        if kv.get('mode', '0') != '0':
+            continue  # a hotspot of its own, not a network it joins
+        ssid = kv.get('ssid', '')
+        if ssid.startswith('P"') and ssid.endswith('"'):
+            name = wpa_text(ssid[2:-1])
+        elif ssid.startswith('"') and ssid.endswith('"') and len(ssid) > 1:
+            name = ssid[1:-1].encode('utf-8', 'surrogateescape')
+        elif re.fullmatch(r'(?:[0-9a-fA-F]{2}){1,32}', ssid):
+            name = bytes.fromhex(ssid)
+        else:
+            continue
+        if 1 <= len(name) <= 32:
+            # Only a network joined with a WPA2 key: not an open, enterprise or WPA3-only one.
+            wpa2 = re.search(r'\bWPA-PSK', kv.get('key_mgmt', 'WPA-PSK'))
+            nets.append((name, kv.get('psk', '') if wpa2 else ''))
+    if on is None and len(nets) == 1:
+        on = nets[0][0]
+    if on is None or not 1 <= len(on) <= 32:
+        return None, None
+    for name, psk in nets:
+        if name != on:
+            continue
+        if re.fullmatch('[0-9a-fA-F]{64}', psk):
+            return on, 'ssid=%s\npsk=%s\n' % (on.hex(), psk.lower())
+        if len(psk) > 2 and psk[0] == psk[-1] == '"' and 8 <= len(psk) - 2 <= 63:
+            key = hashlib.pbkdf2_hmac('sha1', psk[1:-1].encode('utf-8', 'surrogateescape'), on, 4096, 32)
+            return on, 'ssid=%s\npsk=%s\n' % (on.hex(), key.hex())
+    return on, None
+
+
+def take_wifi_from(a, name='wifi', **others):
+    """--wifi-from: read the network and its key from a device in the house, before anything touches the unit.
+    Sets a.wifi_copied to wifi.conf's lines (None without the switch) and a's network name.
+    name is where this installer keeps its --wifi; others maps switches that can't go with it to their values."""
+    a.wifi_copied = None
+    host = a.wifi_from
+    if not host:
+        return
+    given = {'--wifi': getattr(a, name), '--wifi-passphrase-file': getattr(a, 'wifi_passphrase_file', None)}
+    given.update(others)
+    clash = sorted(sw for sw, v in given.items() if v)
+    if clash:
+        fail('--wifi-from takes the network from another device, so it cannot be used with %s' % ', '.join(clash))
+    if not re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.:_%-]*', host):
+        fail('--wifi-from takes the address of a TECHO5 device, such as 198.51.100.7')
+    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new']
+    key = os.path.expanduser(getattr(a, 'identity', None) or re.sub(r'\.pub$', '', getattr(a, 'ssh_key', None) or ''))
+    if key and os.path.isfile(key) and key != os.path.expanduser(getattr(a, 'ssh_key', None) or ''):
+        cmd += ['-i', key]
+    try:
+        r = subprocess.run(cmd + ['-l', 'root', host, 'sh -s'], input=WIFI_FROM_SCRIPT.encode(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=40)
+    except FileNotFoundError:
+        fail('--wifi-from needs ssh on this computer')
+    except subprocess.TimeoutExpired:
+        fail('%s did not answer over SSH' % host)
+    if r.returncode:
+        # Only ssh's own words: they never hold what the device answered.
+        why = r.stderr.decode('utf-8', 'replace').strip().split('\n')[-1]
+        fail('could not read the Wi-Fi network from %s: %s\n   Is SSH switched on there, with your key?' % (host, why))
+    ssid, conf = parse_wifi_from(r.stdout.decode('utf-8', 'surrogateescape'))
+    if ssid is None:
+        fail('%s does not say which Wi-Fi network it is on; give --wifi with its name' % host)
+    shown = ''.join(c if c.isprintable() else '?' for c in ssid.decode('utf-8', 'replace'))
+    if conf is None:
+        # Now, not later: some installers ask for a passphrase only after they have written to the unit.
+        fail("%s has no WPA2 key to copy for '%s'. Give --wifi with the name of a network that has one" % (host, shown))
+    note("Wi-Fi network '%s' and its key copied from %s" % (shown, host))
+    setattr(a, name, shown)
+    a.wifi_copied = conf
+
+
 # ------------------------------------------------------------------------------------------ serial ports
 
 class ConsoleGone(OSError):
@@ -956,10 +1095,34 @@ def at_continuation(raw):
     return text.split('\n')[-1] == '> '
 
 
+# The longest line a unit's console shell takes as typed. The rescues' shell is Alpine's BusyBox ash,
+# whose line editing (FEATURE_EDITING_MAX_LEN=2048) drops what is typed past about 2 KB: the line never
+# runs, and the run would only end at its wait as "no answer". Measured with inputs/busybox.static on a
+# pty: 2060 bytes ran, 2062 did not (techo5-dot#119, where 2048-character base64 lines sent by hand
+# failed and 1024-character ones worked). Kept below that, markers and serial guard included.
+CONSOLE_LINE_MAX = 2000
+
+
+def console_line(command, tag):
+    """The line console_exchange types: the command between two markers printed from variables."""
+    return 'b=__T5BEGIN%s__; m=__T5END%s__; echo $b; %s; echo $m\n' % (tag, tag, command)
+
+
+def check_console_line(command, shown=None):
+    """Stops, before anything is typed, on a command the console's shell would drop as too long. The
+    message names only the first word of shown (default the command): the rest can hold a key."""
+    n = len(console_line(command, '0' * 8).encode('utf-8'))
+    if n > CONSOLE_LINE_MAX:
+        word = ((shown or command).split(None, 1) or [''])[0].rstrip(';')[:24]
+        fail('a console command (%s ...) is %d bytes on one line, more than the unit\'s console shell takes '
+             '(%d); nothing was sent' % (word, n, CONSOLE_LINE_MAX))
+
+
 def console_exchange(port, command, wait):
     """Runs one command on a console and returns what it printed, or None when no answer came. The
     markers are printed from variables and matched as whole lines, so the shell echoing the typed line
     (wrapped at 80 columns) never matches one."""
+    check_console_line(command)
     sp = SerialPort(port)
     try:
         sp.write(b'\n')
@@ -975,7 +1138,7 @@ def console_exchange(port, command, wait):
             sp.read()
         tag = secrets.token_hex(4)
         begin, end = '__T5BEGIN%s__' % tag, '__T5END%s__' % tag
-        sp.write(('b=%s; m=%s; echo $b; %s; echo $m\n' % (begin, end, command)).encode('utf-8'))
+        sp.write(console_line(command, tag).encode('utf-8'))
         buf = b''
         lines = []
         deadline = time.time() + wait
@@ -1080,8 +1243,9 @@ class Console:
                     '   group or ModemManager (see docs/install.md); anywhere, another program holding the port, such as\n'
                     '   a terminal left open on it. It can be fixed while this waits.' % self.blocked)
         if not list_consoles(self.ids):
-            return ("no console from the unit has appeared on USB yet. Keep the USB cable in; the unit's screen shows\n"
-                    '   what it is doing (RESCUE when the rescue environment is up).')
+            return ('no console from the unit has appeared on USB yet (a USB serial device, 1d6b:0104 on the\n'
+                    '   Dots). Keep the USB cable in. In a virtual machine, pass that device (or the whole USB port)\n'
+                    "   to it as well. A unit with a screen shows RESCUE when the rescue environment is up.")
         return ''
 
     def find(self):
@@ -1098,7 +1262,13 @@ class Console:
                 return port
         return None
 
+    def _guarded(self, command):
+        return ('if grep -q androidboot.serialno=%s /proc/cmdline; then '
+                'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; ( %s ); fi'
+                % (self.serial, command))
+
     def run(self, command, wait=8):
+        check_console_line(self._guarded(command), shown=command)
         sim = os.environ.get('TECHO5_CONSOLE_SIM')
         if sim:  # installer rehearsals: the command goes to a simulated unit
             r = subprocess.run([sys.executable, sim, self.serial, command], stdout=subprocess.PIPE)
@@ -1111,11 +1281,8 @@ class Console:
         if not port:
             return None
         self.gone = ''
-        guarded = ('if grep -q androidboot.serialno=%s /proc/cmdline; then '
-                   'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; ( %s ); fi'
-                   % (self.serial, command))
         try:
-            out = console_exchange(port, guarded, wait)
+            out = console_exchange(port, self._guarded(command), wait)
         except ConsoleGone as e:
             # Not a port we could not open: it went while the command ran. Said apart from no answer,
             # since what the command did on the unit before it went is not known.
@@ -1128,3 +1295,46 @@ class Console:
             return None
         self._opened(port)
         return out
+
+
+def ask_keep_vendor_wake():
+    """Whether to keep Amazon's wake engine through a TECHO5-only install, asked where somebody can answer."""
+    note("TECHO5 only erases Fire OS. Amazon's wake engine can be copied now, or imported from the OTA later.")
+    if not interactive():
+        note("Use --keep-vendor-wake to copy it before the conversion.")
+        return False
+    while True:
+        answer = input("   Keep Amazon's wake engine and Alexa models (about 30-65 MB)? [y/N]: ").strip().lower()
+        if answer in ('y', 'yes'):
+            return True
+        if answer in ('', 'n', 'no'):
+            return False
+
+
+def convert_techo5_only(console, keep_vendor_wake, guide):
+    """TECHO5 only on an Echo Dot 4th gen, over its USB console: Amazon's wake engine copied into the store first
+    if it is wanted (the root filesystem's own adopter), since techo5-only erases system_a, where it comes from."""
+    if keep_vendor_wake:
+        note("keeping Amazon's wake engine before the conversion")
+        # A previous adoption, including one from a file, has an atomically published manifest.
+        # Keep that copy (and any extra words/locales) on a reinstall, even if Fire OS is gone.
+        present = ('test -s /store/techo5/vendor-wake/manifest.json && '
+                   'test -s /store/techo5/vendor-wake/system/lib/libpryon.so')
+        out = console.run('if %s; then echo "Amazon wake engine already present"; '
+                          'else /usr/local/sbin/techo5-vendor-wake-adopt && %s; fi; '
+                          'echo VENDOR-WAKE-EXIT=$?' % (present, present), 150) or ''
+        for line in out.splitlines():
+            if line.strip() and not line.startswith('VENDOR-WAKE-EXIT='):
+                note(line)
+        if 'VENDOR-WAKE-EXIT=0' not in out.splitlines():
+            fail("could not keep Amazon's wake engine. TECHO5 still runs, and the TECHO5-only conversion "
+                 "was not attempted. Retry adoption while Fire OS is available, or import from the OTA "
+                 "using the setup page (%s)." % guide)
+    out = console.run('techo5-only --yes 2>&1; echo TECHO5-ONLY-EXIT=$?', 180) or ''
+    ok = 'TECHO5-ONLY-EXIT=0' in out.splitlines()
+    for line in out.splitlines():
+        if line.strip() and 'TECHO5-ONLY-EXIT' not in line and (not ok or line.startswith('techo5-only')):
+            note(line)
+    if not ok:
+        fail('techo5-only did not finish (see above); TECHO5 still runs, and running techo5-only on '
+             'the Dot again does what is left')

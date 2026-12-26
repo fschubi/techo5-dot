@@ -31,6 +31,19 @@ BOARD_TYPE_IDS = {
     'A32DOYMUN6DTXA': 'donut',
     'A1JJ0KFC4ZPNJ3': 'cupcake',
 }
+# The Echo Dot 5th gen (cannoli): NAND and UBI volumes, not eMMC, so it is not in BOARD_TYPE_IDS above;
+# update-boot.py hands it to update_boot_cannoli.py.
+CANNOLI_TYPE_ID = 'A4ZXE0RM7LQ7A'
+# The Echo Dot 4th gen (brownie): NAND and UBI volumes, not eMMC, so it is not in BOARD_TYPE_IDS above;
+# update-boot.py hands it to update_boot_brownie.py. Its /proc/idme/device_type_id was read off a unit
+# (2026-12-14); a unit reporting another id is still recognized by /etc/techo5-release.
+BROWNIE_TYPE_IDS = ('A2U21SRK4QGSE1',)
+# The Echo Dot 4th gen with clock (ganache) runs the Echo Dot 4th gen's root filesystem, so its
+# /etc/techo5-release names brownie too, but its boot_b is built from its own OTA by install-ganache.py:
+# update-boot.py stages a root filesystem on it and refuses to build its boot_b. Its
+# /proc/idme/device_type_id was read off a unit (2026-12-21); a unit reporting another id is still
+# recognized by its device tree (amzn,ganache-mt8512-nand-pvt).
+GANACHE_TYPE_IDS = ('A2H4LV5GIZ1JFT',)
 # What each board is called in what the tools say.
 BOARD_NAMES = {
     'biscuit': 'Echo Dot 2nd gen (biscuit)',
@@ -250,7 +263,14 @@ def build_boot_image(recovery, out, alpine_tgz, busybox, wmtup, apks, kernel=Non
 if __name__ == '__main__':
     # release-dot.ps1 checks each kernel it publishes is the board's: python tools/dotimage.py board <file>
     # prints the board, with " 6.1" after it for a Linux 6.1 kernel.
+    # python tools/dotimage.py config <file> CONFIG_X prints the value the kernel was built with
+    # (y, m, a string), or nothing when it is not set.
+    if len(sys.argv) == 4 and sys.argv[1] == 'config':
+        config = kernel_config(sys.argv[2]) or b''
+        m = re.search(rb'^%s=(.*)$' % re.escape(sys.argv[3].encode()), config, re.M)
+        print(m.group(1).decode() if m else '')
+        sys.exit(0)
     if len(sys.argv) != 3 or sys.argv[1] != 'board':
-        sys.exit('usage: dotimage.py board <zImage-dtb>')
+        sys.exit('usage: dotimage.py board <zImage-dtb> | config <zImage-dtb> CONFIG_X')
     b = kernel_board(sys.argv[2])
     print((b + (' 6.1' if kernel_is_61(sys.argv[2], b) else '')) if b else '')

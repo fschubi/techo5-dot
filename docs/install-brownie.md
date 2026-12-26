@@ -1,166 +1,246 @@
-# Installing on the Echo Dot 4th gen (brownie)
+# Putting TECHO5 on an Echo Dot 4th gen
 
-`tools/install-brownie.py` takes an Echo Dot 4th gen (2020, model B7W64E, `brownie`, MT8512, SPI NAND
-with UBI) from stock Fire OS to TECHO5 Linux in one run. **The unit does not need rooting first**: the
-installer carries out the unlock itself, through the preloader's USB download window on the board's pads
-(below), which opens before anything on the NAND is read, so stock, rooted or half-installed units all
-start the same way. Every unit needs the pads once; after that TECHO5 gives root over SSH and USB, and
-new root filesystems go in over the network. **Tested on two units so far**: ours on Fire OS NS6575/8349 (its
-first unlock from stock, and reinstalls since, used the same upload and loader), and one on NS65751/8888
-(techo5-dot#103). Please open an issue with what worked and what didn't.
+This page is for the Echo Dot 4th gen **without** a clock: model **B7W64E**, also called `brownie`. For the
+one with a clock, use [install-ganache.md](install-ganache.md).
 
-How the unit was opened up, rooted and mapped is in the write-up
-[echo-dot-assist discussion #305](https://github.com/Gamer92000/echo-dot-assist/discussions/305): the
-board's USB pads and serial console, the patch offsets, and what differs from the Echo 4th gen (`laser`)
-route in [firebreak](https://github.com/Gamer92000/firebreak) that this rides.
+It's been tested on two units so far, one on Fire OS NS6575/8349 and one on NS65751/8888
+([techo5-dot#103](https://github.com/HuskerMinion/techo5-dot/issues/103)). Please open an issue and tell me
+what worked and what didn't.
 
-The Dot 4 has two boot slots and, by default, keeps both:
+You don't need to root the Dot first. You connect a USB cable to pads on the board, and the installer does
+the unlock and the install in one run. Fire OS stays on the Dot, and you can
+[go back](#going-back).
 
-- **Slot A** stays Amazon's stock Fire OS. Nothing writes it, unless you choose TECHO5 only
-  ([below](#techo5-only-optional)).
-- **Slot B** is TECHO5 Linux, and the unit boots it on every power-on (misc selects slot B). Its boot image
-  is Amazon's own signed kernel and device trees with TECHO5's ramdisk; slot B's U-Boot is the stock one
-  with two branches changed so it boots that ramdisk. The ramdisk boots the root filesystem from a store
-  on userdata, or stays up as a rescue environment when there is none. The rescue's Wi-Fi, SSH and
-  firewall come from a SquashFS payload in `system_b`, since the boot volume (12.4 MiB) has no room for
-  them beside the kernel.
-- **The way back to Fire OS** is `--select-a` (below): it writes only misc's slot-selection block, through
-  the same USB route, and the next power-on boots stock Fire OS.
+One warning first. **This can brick the Dot, and 12 V on the USB lines killed the first Echo Dot 4th gen
+board I tried.** So use one you can live without, and don't pull the power or the USB wires while
+anything is being written.
 
-Amazon's kernel, drivers and firmware are never downloaded from here or published. The installer builds
-everything on your computer from Amazon's public 8349 OTA, which it fetches from
-[FTVDB](https://ftvdb.com/echo/firmware/com.amazon.brownie.android.os/) and checks against a pinned hash.
+**Keep the Dot off Wi-Fi under Fire OS until it's installed.**
 
-## What you need
+## What you'll need
 
-- **USB to the board.** The Dot 4 has no USB port. D+, D− and ground are on the six-pad header under the
-  rubber foot (base side): **TM48 = D+, TM49 = D−, TM80 or TM92 = GND**. **Tape over TM91 first: it is the
-  12 V input, beside the USB pads.** 12 V on the USB lines killed the first board. A short cable with
-  soldered leads or spring probes worked; leave the cable's red (+5 V) wire unconnected. The labelled
-  photo is in the write-up.
-  - **A first time, step by step** (alekspere's, [#103](https://github.com/HuskerMinion/techo5-dot/issues/103)):
-    pull off the glued rubber foot and undo the four Torx T6 screws. Cut the USB-C end off an ordinary
-    USB-A to USB-C cable and bare about 10 cm of its wires, and slide a piece of heat-shrink tubing over
-    each of the three you will solder. Cover TM91 (top left) with a drop of nail polish before touching
-    anything else, then solder black to TM92 (top right, ground), white to TM49 (middle right, D−) and
-    green to TM48 (bottom right, D+). It only has to be done once.
-    [Their photo of the result](https://github.com/user-attachments/assets/42183f12-cee0-4b51-b292-89a27f09810d).
-- Optional but useful: a **1.8 V** USB-serial adapter on **J6** (base side, left edge, near U19): the end
-  pad nearest the LED ring is TX, 921600 8N1; the far end is GND; the middle is not the console.
-- **Linux** with Python 3, `fastboot`, `mksquashfs` (squashfs-tools), `cpio`, `uv` and an SSH key.
-- **[firebreak](https://github.com/Gamer92000/firebreak)** (Gamer92000's, with the laser route), `uv sync`
-  run in it. The installer runs under its environment: it uses firebreak's preloader upload, the laser
-  route's window listener and misc block, and its SquashFS reader.
-- **[laser-os-builder](https://github.com/Gamer92000/laser-os-builder)** (Gamer92000's): its FIT reader,
-  RSA-PSS check and archive-trick re-seal build the two loaders.
-- udev access to the preloader (`0e8d:2000`) and the loader's fastboot (`1949:02b0`) for your user, for
-  example as `/etc/udev/rules.d/73-brownie.rules`:
-  ```
-  SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", ATTR{idProduct}=="2000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
-  SUBSYSTEM=="tty", ATTRS{idVendor}=="0e8d", ATTRS{idProduct}=="2000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
-  SUBSYSTEM=="usb", ATTR{idVendor}=="1949", ATTR{idProduct}=="02b0", MODE="0660", GROUP="plugdev", TAG+="uaccess"
-  SUBSYSTEM=="tty", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
-  ```
-  The last line is the TECHO5 rescue's USB console (step 4); ModemManager is told to leave it alone.
-- **The build inputs** from [building.md](building.md): `inputs/` filled by TECHO5's `tools/fetch-inputs.py --device dot`, and the
-  patched `wpa_supplicant` (`tools/linux/build-wpa-supplicant.sh`). Alpine's stock one does not join Wi-Fi
-  on the Dot 4's MT7663.
-- **The root filesystem** (no release carries one for this device yet): echod built from TECHO5 with
-  `-tags dot,cannoli,brownie`, then
-  ```
-  python3 tools/linux/build-dot-rootfs.py --board brownie --daemon <echod-brownie> --release <version> \
-      --out build/techo5-brownie-rootfs.tar.gz
-  ```
-  It has no Bluetooth stack yet (none is built for the Dot 4's 4.9 kernel).
-- **Keep the unit off Wi-Fi** under Fire OS until it is installed.
+- The Dot and its power adapter.
+- A USB cable you can cut up, or a pogo-pin adapter (step 1).
+- A PC running Linux.
+  It has also been installed from an Apple Silicon Mac. See [macOS](dot4-details.md#macos).
+  On Windows 11, one person built the images in WSL and installed from Windows itself. See
+  [their report](https://github.com/HuskerMinion/techo5-dot/issues/192). The script posted there is a
+  cleaned-up version that hasn't been run on a Dot yet.
+- Home Assistant with the ESPHome integration. It's built in.
 
-## Run it
+## Step 1: Connect USB to the board
 
-Rehearse first: `--dry-run` fetches the OTA and builds everything, and touches no unit.
+The Dot has no USB port. The pads are on a six-pad header under the rubber foot on the bottom.
+**Unplug the Dot first.**
+
+| Pad | What it is |
+| --- | --- |
+| TM48 | D+ (green wire in a usual cable) |
+| TM49 | D− (white wire) |
+| TM80 or TM92 | Ground (black wire) |
+| **TM91** | **12 V. Tape it over before you do anything else.** |
+
+**Leave the cable's red 5 V wire off.** Wire colors aren't always right, so check with a meter.
+
+To solder it, thanks to alekspere ([#103](https://github.com/HuskerMinion/techo5-dot/issues/103)) for these
+steps:
+
+1. Pull off the glued rubber foot and undo the four Torx T6 screws.
+2. Cut the USB-C end off a USB-A to USB-C cable. Bare about 10 cm (4 in) of its wires, and slide heat-shrink
+   tubing over the three you'll solder.
+3. Cover TM91 (top left). A drop of nail polish works.
+4. Solder black to TM92 (top right), white to TM49 (middle right) and green to TM48 (bottom right).
+
+[Here's their photo](https://github.com/user-attachments/assets/42183f12-cee0-4b51-b292-89a27f09810d).
+
+Or skip the soldering with our 3D-printable
+[pogo-pin USB adapter](https://makerworld.com/en/models/3855696-echo-dot-4th-gen-solderless-pogo-pin-usb-adapter)
+(printed and tested on our units). Cover TM91 and leave the 5 V wire off with it too. Keep
+the pins still while the installer runs, because a pad that loses contact can stop a write partway.
+
+**Keep D+ and D− twisted together** up to the last couple of inches. With about 6 inches left loose, a
+Dot wasn't seen at all.
+
+## Step 2: Set up your computer
+
+Install the tools:
+
+```
+sudo apt install git python3 fastboot squashfs-tools cpio openssh-client curl libusb-1.0-0
+curl -LsSf https://astral.sh/uv/install.sh | sh
+. "$HOME/.local/bin/env"
+```
+
+Get the four projects, side by side in one folder. `firebreak` and `laser-os-builder` are Gamer92000's,
+and the unlock is built on them.
+
+```
+git clone https://github.com/Gamer92000/firebreak
+git clone https://github.com/Gamer92000/laser-os-builder
+git clone https://github.com/HuskerMinion/techo5
+git clone https://github.com/HuskerMinion/techo5-dot
+(cd firebreak && uv sync)
+```
+
+Let your user talk to the Dot over USB:
+
+```
+sudo groupadd -f plugdev
+sudo tee /etc/udev/rules.d/73-brownie.rules <<'EOF'
+SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", ATTR{idProduct}=="2000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0e8d", ATTRS{idProduct}=="2000", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1949", ATTR{idProduct}=="02b0", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+EOF
+echo 'SUBSYSTEM=="tty", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"' | sudo tee /etc/udev/rules.d/72-techo5.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo usermod -aG plugdev,dialout "$USER"
+```
+
+Now log out and back in. On Arch, there's no `dialout` group, so use `uucp` in both places.
+
+The last rule is for TECHO5's own USB console. Its file name has to sort before `73-seat-late.rules`.
+
+If you don't have an SSH key yet, make one with `ssh-keygen -t ed25519`. It has to work without a
+passphrase, or be loaded with `ssh-add` first.
+
+## Step 3: Get the files
+
+```
+cd techo5-dot
+python3 ../techo5/tools/fetch-inputs.py --device dot --dot . --out inputs
+```
+
+Then download `techo5-brownie-rootfs-<version>.tar.gz` from the
+[latest release](https://github.com/HuskerMinion/techo5-dot/releases) into the `techo5-dot` folder.
+
+## Step 4: Rehearse
+
+This downloads Amazon's 8349 update for the Dot and builds everything. It touches no Dot.
 
 ```
 python3 tools/install-brownie.py --firebreak ../firebreak --laser-os-builder ../laser-os-builder \
-    --rootfs build/techo5-brownie-rootfs.tar.gz --dry-run
+    --rootfs techo5-brownie-rootfs-<version>.tar.gz --dry-run
+```
 
+Amazon's files aren't in our downloads. The installer builds them on your computer from Amazon's own
+update, which it gets from
+[FTVDB](https://ftvdb.com/echo/firmware/com.amazon.brownie.android.os/) and checks against a known hash.
+
+## Step 5: Install
+
+```
 python3 tools/install-brownie.py --firebreak ../firebreak --laser-os-builder ../laser-os-builder \
-    --rootfs build/techo5-brownie-rootfs.tar.gz --wifi "My network" --ssh-key ~/.ssh/id_ed25519.pub
+    --rootfs techo5-brownie-rootfs-<version>.tar.gz --wifi "My network" --ssh-key ~/.ssh/id_ed25519.pub
 ```
 
-It stops at the first thing not right, and asks for the Dot to be **power-cycled twice**:
+Already have a TECHO5 device on that Wi-Fi? Use `--wifi-from <its address>` instead of `--wifi`, and you don't
+type the password. That device needs SSH switched on, with your SSH key.
 
-1. With the Dot's power out, it starts listening. **Plug the power in** (no buttons). The preloader's USB
-   download window is open for about 1.2 s; the installer catches it, uploads the access loader into RAM,
-   checks the unit (product `brownie`, partition sizes) and writes `boot_b`, `system_b` (the payload),
-   `uboot_b` and, last, `misc`. A failure before `misc` leaves the unit booting Fire OS as before.
-   `misc` is written whole (its slot-selection block, the rest zeroed); stock Fire OS keeps nothing else
-   there that the Dot needs, and `--select-a` writes it the same way to go back.
-2. **Power-cycle again.** The Dot boots the TECHO5 rescue; over its USB console the installer sets the
-   Home Assistant key and name, your SSH key and Wi-Fi (the passphrase is asked for and only WPA's key
-   leaves your computer), pushes the root filesystem into the store over SSH, reboots into it and waits
-   for a healthy boot.
+It asks what to call the Dot. If it says you're not in the `dialout` group or ModemManager is running, fix
+that first. Then you power-cycle the Dot twice:
 
-**A Dot that has never been updated** (one kept in its box since 2021, say) may refuse the access
-loader: the installer keeps printing `BL2 response mismatch (expected 00 00, got ff f3)` at every power
-cycle. Set it up once in the Alexa app and update Fire OS ("Alexa, check for software updates"; it took
-under 20 minutes in techo5-dot#103), then run the installer again.
+1. It tells you to disconnect the Dot's power and press Enter. Then **plug the power in, with no buttons
+   held**. The installer catches the Dot in the first second or so and writes TECHO5 to its second boot slot.
+2. When it asks, **power-cycle again**. The Dot starts TECHO5's rescue system. The installer asks for your
+   Wi-Fi password, sets up your keys, copies TECHO5 over and waits for a healthy start.
 
-At the end it prints the address and the Home Assistant encryption key (kept in its work folder). In Home
-Assistant: **Settings → Devices & services → Add integration → ESPHome**, host the printed address, port
-6053, then the key. SSH from then on is the daemon's: Home Assistant's `ssh_keys` action and SSH switch.
+The USB wires stay connected the whole time. Give the last part a few minutes. The lights come on before
+it's done.
 
-Everything it needs from you (the root filesystem's board, the SSH key pair, the name, access to the
-USB console) is checked before the Dot is touched, and it refuses to start while any other fastboot device
-is attached to the computer.
+## Step 6: Add it to Home Assistant
 
-Run it again later to reinstall: a Dot that already boots a root filesystem is restarted into the rescue
-for the push. The Dot keeps its Home Assistant key (unless `--key-file` gives another), so Home Assistant
-sees the same device. Userdata (about 180 MB, Fire OS's own files beside the store) holds one slot, so a
-reinstall replaces it.
+The installer prints the Dot's address and the path of the file that holds its encryption key, in
+`brownie-work/`. Keep that folder, and keep it private.
 
-## What works and what doesn't yet
+In Home Assistant, go to **Settings → Devices & services → Add integration → ESPHome**. Enter the address
+and port 6053, then the key from that file. Then open the Dot's entry there, click Configure, and turn on **Allow the
+device to perform Home Assistant actions**.
 
-Works on the first unit: the wake word and Home Assistant's voice, the speaker (TI TAS5805M), all four
-microphones (TI TLV320ADC5140, raw at 96 kHz through the HiFi DSP's i2c bus, which the boot brings up from
-the unit's DSP firmware), the LED ring (LP5036), the four buttons, the light sensor (TSL2572) and Wi-Fi
-(MT7663).
+SSH is off after the install. Your key is already on the Dot, so turning on its SSH switch in Home
+Assistant lets you in as `root`.
 
-Not yet: **Bluetooth** (the stack needs building for the 4.9 kernel), **speaker tuning** (it plays flat;
-Fire OS's EQ and limiters for this board are not read yet), **the microphone array's geometry** (so no wake
-direction and no beam; the four microphones are averaged), the **3.5 mm output**, signed releases and
-updates for this device.
+You can unplug the USB wires now. The installer can use them again any time.
 
-## TECHO5 only (optional)
+## Updates
 
-Fire OS in slot A is a fallback some want and some don't. **TECHO5 only** puts TECHO5 in both boot slots
-and gives Fire OS's system volume to TECHO5:
+Updates come through Home Assistant's update card. What the card does depends on how you installed.
 
-- **Boot slot A gets TECHO5's boot image and loader** (copied on the unit from slot B, read back). The
-  Dot's LK keeps a priority, a try count and a "booted well" mark for each slot in misc, and starts the
-  slot of higher priority. A slot not yet marked good loses a try each time it starts and, with none left,
-  is given up for the other: both seen on the first unit. `techo5-bootslot install` writes a new boot
-  image into the slot not running and puts it first, unmarked, with 3 tries; the slot's `boot.sh` marks it
-  good once the boot is healthy. One that never comes up falls back to the old one by itself.
-- **`system_a` (Fire OS's system, 119 MB) becomes the store's slot b**, beside slot a on userdata. Two
-  root filesystems fit, so an update goes into the one not running and a bad one falls back to the other.
-  Fire OS's speaker coefficients are kept in the store first, for speaker tuning later.
+## Updates with Fire OS kept (in place)
 
-Fire OS cannot start after it. Coming back to it means writing its volumes back from a backup through the
-preloader route, by hand: no tool here does that yet (install-brownie.py writes slot B and misc only), and
-the slot running must be marked good first (`techo5-bootslot status`). **Back up first**, over SSH with
-TECHO5 running (about 300 MB):
+With Fire OS kept, there's room for only one copy of TECHO5, so an update can replace the running one. It's
+checked first, then swapped at a restart.
+
+**There's no older version to fall back to after that.** If a new release fails to start twice, the Dot
+stays in its rescue system, with Wi-Fi and SSH. Run the installer again, or [go back](#going-back).
+
+A Dot installed with a current release needs nothing extra. If the card says the Dot's `boot_b` ramdisk
+can't finish an in-place update, or that there's `no room for the new slot`, do
+[this once from your computer](dot4-details.md#update-a-dot-installed-before-in-place-updates).
+
+[How updates work](dot4-details.md#how-updates-work) and
+[what to do if one is interrupted](dot4-details.md#when-an-update-is-interrupted) are on the details page.
+
+## What works
+
+- The wake word and Home Assistant's voice, the speaker, all four microphones and Wi-Fi.
+- The light ring, buttons and light sensor.
+- Bluetooth and the 3.5 mm jack since dot-v1.0.114. I've tried a phone playing to the Dot, and the sound
+  moving to the jack and back, on one Dot.
+- Not tested on this system (Linux 4.9): the Dot playing to a Bluetooth speaker, and the Bluetooth proxy.
+
+## TECHO5 only
+
+You can drop Fire OS and use its space for a second copy of TECHO5. Updates then have an older version to
+fall back to.
+
+**Fire OS will not start again, and no tool here puts it back.** Back up first, and read
+[TECHO5 only](dot4-details.md#techo5-only) before you start. It also covers keeping Amazon's wake word
+engine.
+
+## Dot 4 on Linux 6.18
+
+This is optional. It moves a Dot 4 that already runs TECHO5 to Linux 6.18, over Wi-Fi, with no USB wires.
+Bluetooth speakers and the 3.5 mm jack work there. I've run it on one Dot 4 so far, which had no Fire OS
+left on it: to 6.18, back to 4.9, and to 6.18 again.
+
+You need:
+
+- dot-v1.0.114 or newer, installed with `install-brownie.py`. Fire OS kept or TECHO5 only.
+- SSH turned on, and the private key you installed with.
+- A computer with Python 3, `ssh` and about 300 MB free.
+
+The installer also checks the Dot's flash chip and audio chips. If yours aren't supported, it stops and
+changes nothing.
+
+**Plug the Dot in where it can stay for half an hour, and don't unplug it while the installer runs.** Losing
+power while it writes the loader or the kernel means opening the Dot and using USB, and there is no tested
+USB rescue for that yet.
+
+In your `techo5-dot` folder, run `git pull`, then try it without changing anything:
 
 ```
-mkdir backup && cd backup
-for v in $(ssh root@<address> 'ls /sys/class/ubi | grep _'); do
-    n=$(ssh root@<address> cat /sys/class/ubi/$v/name)
-    [ $n = userdata ] || ssh root@<address> cat /dev/$v > $n.img
-done
+python3 tools/install-brownie618.py --host <address> --ssh-key ~/.ssh/id_ed25519 --dry-run
 ```
 
-Then either install with `--techo5-only` (it runs the step at the end), or on a Dot already running
-TECHO5 run `techo5-only` over SSH or its USB console, then reboot: it asks first, slot b is mounted on
-`system_a` from the next boot, and run again it does only what is left. `techo5-bootslot status` shows the boot slots; `slotctl status` the root filesystem slots. Fire
-OS's own files on userdata are left as they were.
+If that ends without an error, run it again without `--dry-run`. It asks you to type `INSTALL`, backs up
+the Dot, writes 6.18 and restarts it twice. **Keep the `backups` folder.** You need it to go back:
+
+```
+python3 tools/install-brownie618.py --host <address> --ssh-key ~/.ssh/id_ed25519 --way-back
+```
+
+To move to 6.18 again later, run the install command with `--choose-618`. It asks for `CHOOSE-6.18`.
+
+An update from Home Assistant never changes the kernel. The CPU temperature and the light sensor need the one from
+dot-v1.0.116. If you moved to 6.18 before that, go back to 4.9 and then to 6.18 again to get it.
+
+If it stops, read what it says and run the same command again. **If it says `FREEZE`, don't unplug the Dot
+and don't try again.** Open an issue with what it printed, without your Wi-Fi name, keys or addresses. If 6.18
+doesn't start, don't keep unplugging the Dot. See
+[If 6.18 doesn't start](dot4-details.md#if-618-doesnt-start).
+
+Its messages, its options and what it writes are in
+[Linux 6.18: the reference](dot4-details.md#linux-618-the-reference).
 
 ## Going back
 
@@ -168,8 +248,29 @@ OS's own files on userdata are left as they were.
 python3 tools/install-brownie.py --firebreak ../firebreak --laser-os-builder ../laser-os-builder --select-a
 ```
 
-With the power out, start it, then plug the power in: it builds only the access loader and the block
-(no system image, `mksquashfs` or `cpio` needed), and writes only misc's block selecting slot A, and
-the next power-on boots stock Fire OS. The store on userdata stays; running the installer again selects
-slot B and TECHO5 comes back. The preloader's window opens before anything on the NAND is read, so this
-works whatever state slot B is in. After TECHO5 only, `--select-a` starts TECHO5's slot A, not Fire OS.
+With the USB wires connected, disconnect the power, press Enter when it asks, and plug the power in. The next
+power-on starts stock Fire OS. TECHO5 stays on the Dot, and running the installer again brings it back.
+
+This works whatever state TECHO5 is in. After [TECHO5 only](#techo5-only) there's no Fire OS to go back to,
+and `--select-a` just starts TECHO5's other slot.
+
+## If something goes wrong
+
+After a stopped run, you can run the installer again. It reaches the Dot through the pads whatever is on it.
+
+| What you see | What to do |
+| --- | --- |
+| `another fastboot device is attached` | Unplug other devices in fastboot. It can also be this Dot after a stopped run: pull its power and run again. |
+| `the access loader was not taken` or `no fastboot came up` | Check the wires and ground, then power-cycle and run again. In a virtual machine, USB can be too slow. Use the computer itself, or a container with direct USB access. |
+| `BL2 response mismatch (expected 00 00, got ff f3)` at every power cycle | A Dot that has never been updated may do this. Set it up once in the Alexa app, say "Alexa, check for software updates", let it finish and run the installer again. |
+| `Permission denied` on the console, or `the Dot did not answer on USB` | Check `72-techo5.rules` from step 2. Stop ModemManager with `sudo systemctl stop ModemManager`, or add yourself to `dialout` and log in again. Run it again. |
+| `the Dot did not get an address on Wi-Fi` | Check the network name and password, and run it again with `--wifi`. More in [If the rescue doesn't join Wi-Fi](dot4-details.md#if-the-rescue-doesnt-join-wi-fi). |
+| `did not report healthy in 5 minutes` | The Dot falls back to its rescue system on its own. The logs are in `/data/techo5-linux/`. Open an issue with them. |
+| Home Assistant can't reach the address | Look the Dot up in your router's device list. |
+
+Run the installer again to reinstall. The Dot keeps its Home Assistant key, so Home Assistant sees the same
+device.
+
+Stuck on something else? Open an issue and paste what the installer said.
+
+Want to know how it works, or build things yourself? That's in [dot4-details.md](dot4-details.md).

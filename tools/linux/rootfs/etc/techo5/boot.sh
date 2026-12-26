@@ -11,7 +11,7 @@ export HOME=/root
 
 MISC=/dev/mmcblk0p8
 RECOVERY=/dev/mmcblk0p12
-SYSTEM=/dev/mmcblk0p14   # Android's system: the Wi-Fi firmware is adopted from it, once
+SYSTEMS="/dev/mmcblk0p14 /dev/mmcblk0p13"   # system_b and system_a: Fire OS's files are adopted from them, once
 STORE=/dev/mmcblk0p15    # cache: the slot store, /techo5 on it
 DATA=/dev/mmcblk0p16     # userdata: the daemon's state, and the logs
 S=/store/techo5
@@ -25,6 +25,9 @@ $BB mount -o remount,rw / 2>/dev/null
 $BB chmod 755 / 2>/dev/null
 
 $BB mount -t proc proc /proc 2>/dev/null
+# Every line of this start is kept: the kernel's limit for /dev/kmsg (10 lines in 5 seconds, then dropped)
+# would lose some, errors too. Back to the limit once the start is done.
+[ -w /proc/sys/kernel/printk_devkmsg ] && echo on > /proc/sys/kernel/printk_devkmsg
 # Another user's processes, and their command lines, are root's to see: the services that drop root
 # (avahi, the AirPlay and Spotify Connect receivers) see only their own. As on TECHO5's images.
 $BB mount -o remount,hidepid=2 /proc 2>/dev/null
@@ -38,6 +41,15 @@ for k in protected_symlinks:1 protected_hardlinks:1 protected_fifos:2 protected_
 	[ -w "$f" ] && echo "${k##*:}" > "$f" 2>/dev/null
 done
 [ -w /proc/sys/kernel/dmesg_restrict ] && echo 1 > /proc/sys/kernel/dmesg_restrict
+# Kernel addresses hidden from everyone, root included (as on the Echo Pop); echod's security check wants it.
+[ -w /proc/sys/kernel/kptr_restrict ] && echo 2 > /proc/sys/kernel/kptr_restrict
+# Programs that are not root load no BPF programs of their own (2, or 1 on a kernel that knows only that), and
+# no Magic SysRq key, as TECHO5's Show images do.
+if [ -w /proc/sys/kernel/unprivileged_bpf_disabled ]; then
+	echo 2 > /proc/sys/kernel/unprivileged_bpf_disabled 2>/dev/null ||
+		echo 1 > /proc/sys/kernel/unprivileged_bpf_disabled 2>/dev/null || true
+fi
+[ -w /proc/sys/kernel/sysrq ] && echo 0 > /proc/sys/kernel/sysrq
 $BB mount -t sysfs sysfs /sys 2>/dev/null
 $BB mount -t tmpfs -o mode=0755 tmpfs /dev 2>/dev/null
 # /dev/null has to be the device, first thing on the fresh /dev: everything from here on writes to
@@ -86,7 +98,7 @@ $BB --install -s 2>/dev/null
 for t in slotctl wifi-set to-twrp techo5-net; do $BB ln -sfn /usr/local/sbin/$t /usr/sbin/$t; done
 $BB mknod -m 600 $MISC b 179 8 2>/dev/null
 $BB mknod -m 600 $RECOVERY b 179 12 2>/dev/null
-$BB mknod -m 600 $SYSTEM b 179 14 2>/dev/null
+for p in $SYSTEMS; do $BB mknod -m 600 $p b 179 ${p##*p} 2>/dev/null; done
 $BB mknod -m 600 $STORE b 179 15 2>/dev/null
 $BB mknod -m 600 $DATA b 179 16 2>/dev/null
 $BB mdev -s
@@ -121,6 +133,7 @@ lock_store() {
 	[ ! -L $S ] && $BB chmod 700 $S 2>/dev/null
 	for p in /store $S $S/slots $S/slots/a $S/slots/b $S/firmware $S/firmware/* \
 		$S/audio-algorithms $S/audio-algorithms/* $S/audio_device.xml* $S/VolumeCurves.xml* \
+		$S/vendor-wake $S/vendor-wake/* \
 		$S/linux.img $S/linux-prev.img $S/twrp.img $S/back-to-linux.sh \
 		$S/.techo5-store $S/active $S/slots/*.state; do
 		[ -e "$p" ] && [ ! -L "$p" ] && $BB chmod go-w "$p" 2>/dev/null
@@ -234,12 +247,14 @@ case "$($BB cat /run/techo5/boot-reason 2>/dev/null)" in watchdog | panic)
 esac
 # The wake word models the image carries, any this unit does not have yet: the installer copied
 # a set once, and a model added to the image since reaches the unit at its next update, so every
-# unit offers the same words. Nothing on the unit is replaced or removed.
+# unit offers the same words. Nothing on the unit is replaced or removed, and a word the owner
+# removed or replaced on the setup page (<id>.removed) stays gone.
 if [ -d /usr/share/techo5/models ] && [ -d /data/misc/echolocal ]; then
 	$BB mkdir -p /data/misc/echolocal/models
 	n=0
 	for f in /usr/share/techo5/models/*; do
 		[ -e "/data/misc/echolocal/models/${f##*/}" ] && continue
+		wbase=${f##*/}; [ -e "/data/misc/echolocal/models/${wbase%.*}.removed" ] && continue
 		$BB cp "$f" /data/misc/echolocal/models/ && n=$((n + 1))
 	done
 	[ $n -gt 0 ] && say "wake word models: $n files added from the image"
@@ -273,6 +288,53 @@ if [ -d $g ]; then
 	say "usb console $([ -e /dev/ttyGS0 ] && echo up || echo missing)"
 fi
 
+# system_with <path>...: mounts, read-only at /android, the system partition that has one of these files,
+# named as under Fire OS's /system. SYSDEV is the partition, SYSROOT its /system, SYSREAL the file found.
+# Fire OS runs from either partition, and the other can hold something else: one Echo 2nd gen had no
+# system/ folder on system_b, its Wi-Fi firmware in etc/firmware there, and a whole Fire OS on system_a
+# (techo5-dot#178). So a whole Fire OS is looked for on both before a partition without the system/ folder
+# is taken. SYSALSO names a file that has to be beside the one found, for that call only. When it returns 1
+# SYSSEEN is set if every partition that mounts was looked at, and nothing is mounted unless an unmount failed.
+system_with() {
+	local top dev p also=$SYSALSO
+	SYSDEV= SYSROOT= SYSREAL= SYSSEEN= SYSALSO=
+	# Never mounted over: a mount an earlier look could not take off comes off first, or nothing is looked at.
+	while $BB grep -q ' /android ' /proc/mounts; do
+		$BB umount /android 2>/dev/null || { say "/android will not unmount"; return 1; }
+	done
+	for top in /system ""; do
+		for dev in $SYSTEMS; do
+			$BB mount -t ext4 -o ro,noatime,noload $dev /android 2>/dev/null || continue
+			SYSSEEN=1
+			for p in "$@"; do
+				on_system "/android$top/$p" && [ -s "$REAL" ] || continue
+				p=$REAL
+				[ -z "$also" ] || { on_system "${p%/*}/$also" && [ -s "$REAL" ]; } || continue
+				SYSDEV=$dev SYSROOT=/android$top SYSREAL=$p
+				return 0
+			done
+			# Not every partition was looked at then: no caller may take that for "not there".
+			$BB umount /android 2>/dev/null || { SYSSEEN=; say "$dev will not unmount"; return 1; }
+		done
+	done
+	return 1
+}
+
+# on_system <path under /android>: a file that is really on the mounted partition, its own path in REAL. A
+# link there can be absolute (vendor -> /system/vendor) and would lead to this slot's files instead.
+on_system() {
+	REAL=$($BB readlink -f "$1" 2>/dev/null)
+	case "$REAL" in "$($BB readlink -f /android)"/*) [ -f "$REAL" ] ;; *) return 1 ;; esac
+}
+
+# copy_system <folder> <to> [but]: copies the files of the folder that are really on the partition, except but.
+copy_system() {
+	local f
+	for f in "$1"/*; do
+		[ "${f##*/}" != "$3" ] && on_system "$f" && $BB cp "$REAL" "$2/${f##*/}" 2>/dev/null
+	done
+}
+
 # --- The unit's audio coefficients: the speaker's tuning (lib/asp) and the microphones' beamformer
 # (lib/subband), which Fire OS keeps beside the firmware and which nothing carried across until now.
 # Without them the speaker plays untuned, the Speaker EQ switch cannot turn on because there is no
@@ -284,10 +346,10 @@ adopt_audio() {
 	if [ -d /etc/audio-algorithms ] && [ ! -L /etc/audio-algorithms ]; then
 		$BB cp /etc/audio-algorithms/* $AA/ 2>/dev/null
 		say "audio coefficients taken from this slot into $AA"
-	elif $BB mount -t ext4 -o ro,noatime $SYSTEM /android 2>/dev/null; then
-		$BB cp /android/system/vendor/etc/audio-algorithms/* $AA/ 2>/dev/null
+	elif system_with vendor/etc/audio-algorithms/MBCL.cfg etc/audio-algorithms/MBCL.cfg; then
+		copy_system ${SYSREAL%/*} $AA
 		$BB umount /android
-		say "audio coefficients adopted from the system partition: $($BB ls $AA 2>/dev/null | $BB wc -l) files"
+		say "audio coefficients adopted from $SYSDEV: $($BB ls $AA 2>/dev/null | $BB wc -l) files"
 	else
 		say "no audio coefficients to adopt: the speaker plays untuned"
 	fi
@@ -305,28 +367,59 @@ adopt_audio() {
 #                      speaker follows it (echod speaker/vendor_volume.go).
 adopt_system_etc() {
 	[ -d $S ] || return 0
-	{ [ -e $S/$1 ] || [ -e $S/$1.missing ]; } && return 0
-	if $BB mount -t ext4 -o ro,noatime $SYSTEM /android 2>/dev/null; then
-		if $BB cp /android/system/etc/$1 $S/$1.new 2>/dev/null; then
+	# .missing was written by releases that looked on system_b alone: those units look once more.
+	{ [ -e $S/$1 ] || [ -e $S/$1.missing2 ]; } && return 0
+	if system_with etc/$1; then
+		if $BB cp $SYSREAL $S/$1.new 2>/dev/null; then
 			$BB mv $S/$1.new $S/$1
-			say "$1 adopted from the system partition"
+			$BB rm -f $S/$1.missing
+			say "$1 adopted from $SYSDEV"
 		else
-			# Not looked for again on every boot: the system partition is not mounted for nothing.
 			$BB rm -f $S/$1.new
-			: > $S/$1.missing
-			say "no $1 on the system partition"
+			say "$1 is on $SYSDEV but could not be copied"
 		fi
 		$BB umount /android
 		$BB sync
+	elif [ -n "$SYSSEEN" ]; then
+		# Not looked for again on every boot: the system partitions are not mounted for nothing.
+		$BB rm -f $S/$1.missing
+		: > $S/$1.missing2
+		$BB sync
+		say "no $1 on the system partitions"
 	else
 		say "no system partition to adopt $1 from"
+	fi
+}
+
+adopt_vendor_wake() {
+	local loc= out= rc=0
+	[ -d $S ] && [ -e $S/vendor-wake.on ] || return 0
+	[ -x /usr/local/bin/echod ] || { say "vendor-wake: /usr/local/bin/echod missing"; return 0; }
+	if system_with lib/libpryon.so; then
+		if [ -r $S/vendor-wake/want ] && [ ! -L $S/vendor-wake/want ]; then
+			loc=$($BB sed 's/[[:space:]]//g; /^$/d' $S/vendor-wake/want 2>/dev/null | $BB tr '\n' ',' | $BB sed 's/,$//')
+		fi
+		out=$($BB timeout -s KILL 120 /usr/local/bin/echod tools vendor-wake-adopt --system $SYSROOT --store "$S" ${loc:+--locales "$loc"} 2>&1) || rc=$?
+		out=$(printf '%s' "$out" | $BB tr '\n' ' ')
+		if [ $rc -eq 0 ]; then
+			$BB sync
+			say "vendor-wake: ${out:-ok}"
+		else
+			say "vendor-wake: adopt failed (rc=$rc): $out"
+		fi
+		$BB umount /android
+		lock_store
+	elif [ -n "$SYSSEEN" ]; then
+		say "vendor-wake: no lib/libpryon.so on the system partitions"
+	else
+		say "vendor-wake: no system partition to adopt from"
 	fi
 }
 
 # --- Wi-Fi firmware. The unit's own, adopted once into the store and shared by both slots, so a slot
 # that arrives by update needs nothing from Android. It is Amazon's, so it is never in a published
 # rootfs — every unit takes it from itself: from a slot that adopted it before the store kept it, or
-# from Android's system partition, which is then never mounted again.
+# from Fire OS's system partitions (system_with), which are then not mounted for it again.
 FW=$S/firmware
 AA=$S/audio-algorithms
 [ -d $S ] || FW=/etc/firmware.slot
@@ -336,17 +429,30 @@ if [ ! -e $FW/WIFI_RAM_CODE_8163 ]; then
 	if [ -e /etc/firmware/WIFI_RAM_CODE_8163 ] && [ ! -L /etc/firmware ]; then
 		$BB cp /etc/firmware/* $FW/ 2>/dev/null
 		say "firmware taken from this slot into $FW"
-	elif $BB mount -t ext4 -o ro,noatime $SYSTEM /android 2>/dev/null; then
-		$BB cp /android/system/vendor/firmware/* $FW/ 2>/dev/null
+	elif SYSALSO=WMT_SOC.cfg; system_with vendor/firmware/WIFI_RAM_CODE_8163 etc/firmware/WIFI_RAM_CODE_8163; then
+		# WIFI_RAM_CODE_8163 is what says the set is there, so it goes in last and whole, and only beside a
+		# whole WMT_SOC.cfg: the driver's start panics without that one.
+		copy_system ${SYSREAL%/*} $FW WIFI_RAM_CODE_8163
+		if $BB cmp -s ${SYSREAL%/*}/WMT_SOC.cfg $FW/WMT_SOC.cfg &&
+			$BB cp $SYSREAL $FW/wifi.new 2>/dev/null && $BB cmp -s $SYSREAL $FW/wifi.new &&
+			$BB sync && $BB mv $FW/wifi.new $FW/WIFI_RAM_CODE_8163; then
+			say "firmware adopted from $SYSDEV into $FW: $($BB ls $FW | $BB tr '\n' ' ')"
+		else
+			# Nothing half copied is taken for the firmware: the next start tries again.
+			$BB rm -f $FW/wifi.new
+			say "the Wi-Fi firmware is on $SYSDEV but could not be copied into $FW"
+		fi
 		$BB umount /android
-		say "firmware adopted from the system partition into $FW: $($BB ls $FW | $BB tr '\n' ' ')"
+	elif [ -n "$SYSSEEN" ]; then
+		say "no WIFI_RAM_CODE_8163 with WMT_SOC.cfg on the system partitions ($SYSTEMS): nothing to adopt"
 	else
-		say "no firmware anywhere to adopt"
+		say "no firmware anywhere to adopt: the system partitions ($SYSTEMS) could not be read"
 	fi
 	$BB sync
 fi
 adopt_system_etc audio_device.xml
 adopt_system_etc VolumeCurves.xml
+adopt_vendor_wake
 if [ -e $FW/WIFI_RAM_CODE_8163 ]; then
 	[ -L /etc/firmware ] || $BB rm -rf /etc/firmware
 	$BB ln -sfn $FW /etc/firmware
@@ -388,7 +494,9 @@ else
 fi
 
 # --- The network: the one set with wifi-set, or the one Fire OS saved (usr/local/sbin/techo5-net).
-IP=$(/usr/local/sbin/techo5-net)
+# T5_V6_EARLY: on a network with no IPv4 at all, stop waiting for a lease once it is plainly IPv6 only
+# (techo5#1063); this boot only logs the address. The rescue and wifi-set wait for IPv4 as before.
+IP=$(T5_V6_EARLY=1 /usr/local/sbin/techo5-net)
 say "address ${IP:-none}"
 
 # --- SSH belongs to the daemon (TECHO5 feature/security): it starts dropbear only while the SSH
@@ -433,10 +541,11 @@ fi
 # TECHO5's images, so a Dot that stays up for months stays on time, and one whose first half hour had
 # no time server gets its clock when one answers.
 gw=$($BB route -n 2>/dev/null | $BB awk '$1 == "0.0.0.0" { print $2; exit }')
-# The home's own time server, set on the setup page (echod feature/timezone), is asked first.
-own=$($BB head -n 1 /data/misc/echolocal/ntp-server 2>/dev/null | $BB tr -cd 'A-Za-z0-9.:-')
+# The peers (etc/techo5/ntp.sh): the home's own time server set on the setup page first, else the ones the
+# network offered over DHCP, then the internet's.
+. /etc/techo5/ntp.sh
 ( n=0
-	until $BB timeout -s KILL 40 $BB ntpd -n -q ${own:+-p "$own"} -p time.cloudflare.com -p time.google.com -p 0.pool.ntp.org -p 1.pool.ntp.org ${gw:+-p "$gw"} > /run/techo5/ntpd.log 2>&1; do
+	until $BB timeout -s KILL 40 $BB ntpd -n -q $(t5_ntp_peers) > /run/techo5/ntpd.log 2>&1; do
 		n=$((n + 1))
 		[ $n -ge 30 ] && { echo "techo5-dot boot: clock not set yet, no time server answered; ntpd keeps trying" > /dev/kmsg; break; }
 		$BB sleep 60
@@ -446,7 +555,7 @@ own=$($BB head -n 1 /data/misc/echolocal/ntp-server 2>/dev/null | $BB tr -cd 'A-
 		: > /run/techo5/ntp-set # echod: NTP has the clock, Home Assistant's time leaves it alone
 		echo "techo5-dot boot: clock $($BB date)" > /dev/kmsg
 	fi
-	exec $BB ntpd -n -S /etc/techo5/ntp-event.sh ${own:+-p "$own"} -p time.cloudflare.com -p time.google.com -p 0.pool.ntp.org -p 1.pool.ntp.org ${gw:+-p "$gw"} > /dev/null 2>&1 ) &
+	t5_ntp_keep ) &
 
 # --- The services' own users, which their packages' install scripts would have made. Before the system
 # bus starts, whoever starts it (techo5-bt, or the daemon for AirPlay and Spotify Connect): a bus policy
@@ -489,6 +598,7 @@ fi
 # --- Everything the daemon needs is there: let it start (techo5-run waits on this).
 $BB touch /run/techo5/ready
 say "ready at $($BB date)"
+[ -w /proc/sys/kernel/printk_devkmsg ] && echo ratelimit > /proc/sys/kernel/printk_devkmsg
 
 # A boot is healthy once the daemon has stayed up for a while. Then the slot is committed (a slot fresh
 # from an update stops being on trial) and the try count the initramfs keeps in MISC goes back to zero

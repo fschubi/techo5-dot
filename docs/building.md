@@ -1,8 +1,11 @@
 # Building TECHO5 Dot yourself
 
-You don't need any of this to install or update a Dot. `tools/install-dot.py` and Home Assistant's
-update card use the signed releases. This page is for changing the daemon, the kernel or the root
-filesystem.
+Most installs don't need any of this: `tools/install-dot.py` and Home Assistant's update card use the
+signed releases. **The Echo Dot 5th gen is the exception.** `tools/install-cannoli.py` builds the unit's
+slot-B image on your computer, and that takes the inputs of [step 2](#2-fetch-the-inputs), the patched
+`wpa_supplicant` and `cannoli_hwfixup.ko`, none of which the release carries: see
+[The Echo Dot 5th gen's slot-B image](#the-echo-dot-5th-gens-slot-b-image) for what to build and in which
+order. Otherwise this page is for changing the daemon, the kernel or the root filesystem.
 
 ## 1. Set up your computer
 
@@ -16,10 +19,15 @@ sudo apt install git python3 build-essential bc bison flex libssl-dev curl xz-ut
 
 `pkgconf` gives `/usr/bin/pkg-config`, which `build-wpa-supplicant.sh` runs by full path. Ubuntu
 26.04 works too (Python 3.14, Rust coreutils; the scripts here sort and compare in the C locale, and
-need no Python 2). The TWRP builder for the Echo Dot 5th gen has needs of its own on 26.04; see
-[install-cannoli.md](install-cannoli.md#on-a-newer-linux-host).
+need no Python 2).
 
 and Go 1.26 or later from [go.dev/dl](https://go.dev/dl/) (distribution packages are often older).
+
+**Fedora 44:** For the Echo Dot 5th gen kernel modules, install `openssl-devel-engine` alongside
+`openssl-devel` (`sudo dnf install openssl-devel openssl-devel-engine`). Fedora packages the
+[ENGINE headers](https://packages.fedoraproject.org/pkgs/openssl/openssl-devel-engine/) separately.
+Without them the kernel build stops at `scripts/extract-cert.c` with
+`fatal error: openssl/engine.h: No such file or directory`.
 
 **Windows:** install [Git for Windows](https://git-scm.com/download/win) (Git Bash runs the `.sh`
 scripts), [Go](https://go.dev/dl/) and [Python 3](https://www.python.org/downloads/). For the kernel
@@ -65,11 +73,25 @@ In bash (Linux, macOS, or Git Bash on Windows):
 ```
 export GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0
 (cd ../techo5/echod && go build -tags dot -o ../../techo5-dot/bin/echod-dot ./cmd/echod)
-(cd ../techo5 && go build -o ../techo5-dot/bin/btbridge ./cmd/btbridge)
+(cd ../techo5/echod && go build -o ../../techo5-dot/build/btbridge/btbridge ./cmd/btbridge)   # for the Echo Dot 5th gen's rescue Bluetooth payload (read from build/btbridge/, not bin/)
 go build -o bin/wmtup ./cmd/wmtup
-go build -o bin/ubiblock ./cmd/ubiblock   # for the Echo Dot 5th gen's root filesystem and cannoli-boot-default.py --ssh
+go build -o bin/ubiblock ./cmd/ubiblock   # for install-cannoli.py from TWRP and cannoli-boot-default.py --ssh
 unset GOOS GOARCH GOARM CGO_ENABLED
 ```
+
+The root filesystems carry no `btbridge` or `ubiblock` of their own: echod is both (TECHO5's
+`echod/cmd/internal/multicall`), and `build-dot-rootfs.py` makes `/usr/local/bin/btbridge` (every board but the
+Echo Pop) and `/usr/local/bin/ubiblock` (the Echo Dot 5th gen) hard links to `/usr/local/bin/echod`, stopping when
+the daemon does not carry them. It also leaves out what the packages bring that nothing on the board uses
+(`DROP_UNUSED`: `eapol_test`, `btmon`, the GObject introspection files and a few libraries no program loads), makes
+`/bin/busybox` a hard link to the static busybox, and reads the tarball back to check that every library a program
+needs is in it (`tools/linux/elfdeps.py`).
+
+The vendor-wake helpers (`pryon_stream` and `vendorwake-exec`, installed at
+`/usr/local/lib/techo5/` in every Dot root filesystem) are built in TECHO5 with the Android NDK
+(`NDK=/path/to/ndk bash ../techo5/tools/vendorwake/build.sh`), writing to
+`../techo5/tools/vendorwake/out/`; `build-dot-rootfs.py` looks in `bin/` and there (and runs
+`build.sh` on Linux when they are missing, failing if the NDK is absent).
 
 AirPlay 2 comes from TECHO5's `tools/linux/build-shairport-sync.sh` (Linux or WSL, with zig), which writes
 `bin/techo5-shairport-sync-arm` and `bin/techo5-nqptp-arm` there. Copy them into this repository's `bin/` as
@@ -95,6 +117,7 @@ The Echo 2nd gen's optional Linux 6.1 kernel (LibreEcho's) needs the Arm GNU Too
 
 ```
 bash tools/linux/build-kernel-61.sh       # -> build/kernel-61/techo5-dot-kernel-61-radar.zImage-dtb
+bash tools/linux/build-kernel-61.sh --source-only --source-tarball build/kernel-61/techo5-dot-kernel-61-radar-source.tar.xz  # its source, which release-dot.ps1 ships beside it
 ```
 
 A release carries it too (`release-dot.ps1 -KernelRadar61`).
@@ -123,6 +146,29 @@ mkdir -p build/bt-modules && cp /tmp/techo5-donut-kernel/modules/*.ko build/bt-m
 bash tools/linux/build-wpa-supplicant.sh  # -> build/wpa_supplicant/wpa_supplicant
 ```
 
+The 2019 Echo Dot 3rd gen runs the same root filesystem on a 32-bit kernel, which needs the same modules built for it
+([hardware-crumpet.md](hardware-crumpet.md#bluetooth)). They go in the image beside the others; without them that Dot
+has no Bluetooth audio:
+
+```
+bash tools/linux/build-crumpet-bt-modules.sh --source-tarball build/techo5-crumpet-bt-modules-source.tar.xz
+mkdir -p build/crumpet-bt-modules && cp /tmp/techo5-crumpet-kernel/modules/*.ko build/crumpet-bt-modules/
+```
+
+### The Echo Dot 4th gen's kernel modules (Linux)
+
+The Echo Dot 4th gen keeps Amazon's 4.9 kernel too, and its Bluetooth stack is built the same way. You need a Dot 4's own
+`boot.img` and stock modules, because every symbol the new modules use is compared with that kernel. The model with
+clock has its own build of the kernel, so the script needs that `boot.img` too: `install-ganache.py --dry-run` leaves it
+in `ganache-work/img/`. The same run builds `t5_dsphold.ko`, the restart fix for the model with clock
+([tools/linux/dsphold](../tools/linux/dsphold)). The script's header says where the sources and the compiler come from:
+
+```
+AMZ_TARBALL=... MAINLINE=... STABLE=... TOOLCHAIN=... \
+  bash tools/linux/build-brownie-bt-modules.sh --source-tarball build/techo5-brownie-bt-modules-source.tar.xz \
+  --clock-boot <ganache boot.img> <stock boot.img> <stock module>...   # -> build/brownie-bt-modules
+```
+
 ## 6. The root filesystem
 
 ```
@@ -143,6 +189,15 @@ Spotify Connect and AirPlay 2 are in the image only if `bin/` has their programs
 `build-shairport-sync.sh` as `bin/techo5-shairport-sync` and `bin/techo5-nqptp`. Without them the script
 says so and builds the image without that feature.
 
+The 64-bit images on Linux 6.18 (`--board churro` for the Echo Pop, `--board brownie618` for the Echo Dot
+4th gen) stop instead. They need `bin/techo5-librespot` and, for AirPlay 2, the output of
+`build-shairport-sync.sh -a arm64` as `bin/techo5-shairport-sync-arm64` and `bin/techo5-nqptp-arm64`.
+`release-dot.ps1` needs the same files to build the Echo Pop's image.
+
+`release-dot.ps1` gives the Echo Dot 4th and 5th gen a smaller Spotify Connect program, because their update
+must fit beside Fire OS. It takes it from `bin/techo5-librespot-small`. TECHO5's
+`tools/linux/build-librespot.sh -o <that path>` writes it.
+
 ## 7. Install your build
 
 On a Dot in TWRP or rooted Fire OS, the installer takes your files in place of the release's:
@@ -161,27 +216,138 @@ On a Dot already running TECHO5 (SSH switched on in Home Assistant, with a key):
   `/run`, root's alone and not capped, rather than `/tmp`, which is bounded at 32 MB, less than a daemon,
   and which anyone on the device can write to.
 
-## The Echo Dot 5th gen's first Linux boot (bring-up)
+## Your own builds from a custom update server
+
+A daemon built with a custom update server asks that server for updates before this repository's
+releases (TECHO5's `echod/internal/update/custom.go`): a fleet controller, for example, that hands your
+units builds of your own. Its public key and address are stamped in at build time, and the server's
+manifest is believed only with that key's signature, as a release's is with the release key's:
+
+```
+export GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0
+U=github.com/HuskerMinion/techo5/echod/internal/update
+L=github.com/HuskerMinion/techo5/echod/internal/layout
+(cd ../techo5/echod && go build -tags dot -trimpath \
+  -ldflags "-s -w -X '$U.customKey=<base64 ed25519 public key>' -X '$U.customURL=http://<server>:<port>' \
+    -X '$L.Version=v1.0.112-custom.1'" \
+  -o ../../techo5-dot/bin/echod-dot ./cmd/echod)
+unset GOOS GOARCH GOARM CGO_ENABLED
+```
+
+Stamp the version, and stamp the same one as the manifest's `version` and in `--release` below. A
+daemon built without it reports `v0.0.0-dev`, so the server's build always looks newer than the one
+running: with automatic updates on, the unit installs the whole root filesystem again and reboots every
+night.
+
+Use the tags of the unit's board, as in [3](#3-the-daemon-and-tools). A unit that boots from slots installs a
+whole root filesystem rather than a daemon, so put yours in the release's own one instead of building
+the image:
+
+```
+python3 tools/repack-rootfs.py --base techo5-dot-rootfs-v1.0.111.tar.gz --echod bin/echod-dot \
+  --release "techo5-dot v1.0.112-custom.1" --out build/techo5-dot-rootfs-v1.0.112-custom.1.tar.gz
+```
+
+Check the base against the release's signed `manifest.json` first. Everything but the daemon and
+`/etc/techo5-release` stays as the release has it, and the hard links to the daemon run yours. The tool
+refuses a base with a member name that has `..` in it or starts with `/`, and a daemon built for another
+machine than the base's busybox.
+
+The server serves `<customURL>/fetch/firmware/<arch>/manifest.json` and its `.sig`: base64 of the
+ed25519 signature over `TECHO5 custom manifest v1` and a newline, then the manifest's bytes. The
+manifest has the shape of a release's (`version`, `binaries`, `rootfs`, keyed by the unit's
+architecture, e.g. `arm-dot`). Give the version the next patch number with a prerelease of your own
+(`v1.0.112-custom.1` on top of v1.0.111), so it ranks above the release it was built on; it is the
+version the daemon has stamped in. An unreachable server, or a manifest that is unsigned, signed by
+another key or expired, fails the check, so a release does not replace your build while the server is
+down. A 404 hands the check to the releases, though: if a newer release is out then, the unit installs
+it, and a release's daemon has no custom server, so the unit stays on the releases until you install
+your build again. Let the server answer 404 only for units that should go back to the releases.
+
+Stamp an `expires` into the manifest (RFC 3339, e.g. `"expires": "2027-06-30T00:00:00Z"`, as
+`mkmanifest -expires` does for a release's) and sign it again before then. Over plain http another
+device on the network can replay an old signed manifest and so hold the unit's updates back; an expired
+one is no longer believed.
+
+Install the first such build the usual way ([7](#7-install-your-build)); after that the unit takes the
+server's builds as updates.
+
+## The Echo Dot 5th gen's slot-B image
 
 The Echo Dot 5th gen (2022, `cannoli`) installs with `tools/install-cannoli.py`
-([install-cannoli.md](install-cannoli.md)), which runs the steps below for you. Its Linux image goes in
-slot B, beside Fire OS in slot A. The image's ramdisk boots a root filesystem from a store on userdata
-(see Root filesystem below). When there is none, or it is broken, the ramdisk stays up as a rescue
-environment. The rescue has a root shell on the UART (921600 8N1) and over USB (a COM port), a log on
-userdata, Wi-Fi on the network Fire OS saved, and SSH with an `authorized_keys` on userdata.
+([install-cannoli.md](install-cannoli.md)). Its Linux image goes in slot B, beside Fire OS in slot A. The
+image's ramdisk boots a root filesystem from a store on userdata (see Root filesystem below). When there is
+none, or it is broken, the ramdisk stays up as a rescue environment. The rescue has a root shell on the
+UART (921600 8N1) and over USB (a COM port), a log on userdata, Wi-Fi on the network Fire OS saved, and SSH
+with an `authorized_keys` on userdata.
 
-It is built from the unit's own folder: `bundle/` (the OS bundle cannoli-os-builder made for it) and
-`m0/` (its backup, for the Wi-Fi driver and firmware). With the inputs of step 2, first build
-`cannoli_hwfixup.ko` in WSL (see Kernel modules below), then the image:
+The installer builds the image itself (`tools/linux/build-cannoli-image.py`) from its backup of the unit,
+`backups/<serial>/m0/` in this checkout (`--backups`, or `TECHO5_BACKUPS`): the stock boot FIT from the
+unit's own `boot_a` volume, its U-Boot from `uboot_b`, and the Wi-Fi driver and firmware from `modules/`
+and `firmware/`. A `--dry-run` on a rooted unit takes that backup. On a stock unit the dry run stops after
+the checks; the real run roots it with firebreak, then takes the backup. Nothing makes a
+`../cannoli-<serial>` folder: the installer (`--unit`) only reads it, for a firebreak `bundle/`, an unpacked
+8349 OTA in `stock-8349-parts/` (only for an older unit's BL2) or a `builds/cannoli_hwfixup.ko` put there.
+
+What it needs built first, besides the inputs of step 2 (it stops without `inputs/busybox.static`), in this
+order:
+
+1. **The patched `wpa_supplicant`**, in Linux or WSL: `tools/linux/build-wpa-supplicant.sh`, to
+   `build/wpa_supplicant/wpa_supplicant`. Without it the image carries Alpine's, which does not join on
+   this unit's Wi-Fi driver, so the rescue environment has no Wi-Fi. It also sets up the cross compiler
+   (`~/wpa-build/toolchain`) that the module scripts below use unless `CROSS_COMPILE` is set.
+2. **The unit's backup**: `python3 tools/install-cannoli.py --serial <serial> --dry-run` on a rooted unit
+   (or the first real run on a stock one, which stops for step 3 once the backup is taken).
+3. **`cannoli_hwfixup.ko`**, in Linux or WSL, built against the unit's own stock kernel (see Kernel modules
+   below for the two source drops):
+
+   ```
+   FILL=<6.5.5.5 kernel tree> \
+     tools/linux/build-cannoli-hwfixup.sh <6.5.7.1 drop>/platform.tar backups/<serial>/m0/u_<N>.bin backups/<serial>/m0/modules/*.ko
+   ```
+
+   - `<6.5.7.1 drop>/platform.tar`: the 6.5.7.1 drop's `platform.tar`. The script unpacks its
+     `kernel/mediatek/5.4` into `WORK` (default `~/cannoli-kernel-6571`).
+   - `FILL`: the 6.5.5.5 drop's kernel tree, the folder that holds the kernel's `Makefile` and
+     `scripts/config` (the script checks for both). It is the drop's `kernel/mediatek/5.4`; where the drop
+     keeps it inside a `platform.tar`, unpack that first and point `FILL` at the `kernel/mediatek/5.4`
+     folder inside what it unpacked (for example `<folder>/platform/kernel/mediatek/5.4` when unpacked
+     into a folder `platform/`).
+   - `u_<N>.bin`: the backup of the unit's `boot_a` volume, its stock boot FIT. The script reads the
+     kernel's configuration and symbol CRCs from it. `<N>` is the volume's number on that unit:
+     `awk -F'\t' '$2 == "boot_a" {print $1}' backups/<serial>/m0/ubi-sha256.txt` prints the file's name
+     without `.bin`. If it prints more than one, take the newest: a volume that changed between backups is
+     kept beside the first copy, with a date in its name.
+   - `modules/*.ko`: the unit's stock modules, which the CRC reader is checked against.
+
+   The module goes to `build/cannoli-hwfixup/cannoli_hwfixup.ko`, where the installer looks first
+   (then `<unit>/builds/`, or `--hwfixup <file>`). A real run without it stops once the backup is taken,
+   before slot B is built: the image would boot with no speaker, microphones, wake word or LED ring
+   ([#132](https://github.com/HuskerMinion/techo5-dot/issues/132)). `--no-hwfixup` installs without it
+   anyway.
+4. **The root filesystem**: the release's `techo5-cannoli-rootfs-<version>.tar.gz`, passed with
+   `--rootfs`, or your own build of it to `build/techo5-cannoli-rootfs.tar.gz` (Root filesystem below),
+   which is the default.
+
+Then run the installer for real. What it runs for the image, by hand:
 
 ```
-FILL=<6.5.5.5 drop>/kernel/mediatek/5.4 \
-  tools/linux/build-cannoli-hwfixup.sh <6.5.7.1 drop>/platform.tar <unit>/stock-8349-parts/boot.img <unit>/m0/modules/*.ko
-python3 tools/linux/build-cannoli-image.py --unit ../cannoli-<serial>
+python3 tools/linux/build-cannoli-image.py --unit backups/<serial> \
+  --boot backups/<serial>/m0/u_<N>.bin --uboot backups/<serial>/m0/u_<M>.bin
 ```
+
+with `u_<M>.bin` the `uboot_b` row of `ubi-sha256.txt`. `--unit` is a folder with `m0/`; without
+`--boot` and `--uboot` it takes `bundle/boot_a.img` and `bundle/uboot_b.img` from it. The module comes
+from `build/cannoli-hwfixup/` unless `--hwfixup` names another, and the script only prints a note when
+there is none.
 
 U-Boot leaves the ring, the amplifier and the microphone converter disabled on a slot-B boot, and the
 module creates their devices from the device tree.
+
+The modules are built for 8349's kernel. Fire OS NS65751/8888's kernel has the same configuration and
+exported-symbol CRCs, so the same modules load on an 8888 unit, and an 8888 unit's own `boot_a` backup
+and `m0/modules/*.ko` serve in these commands as 8349's do: the checks accept either build's kernel
+release.
 
 The image is the unit's stock FIT with only the ramdisk replaced. The kernel and device tree are
 signed and the ramdisk is not, so the signature still holds. The script checks that everything else is
@@ -197,10 +363,10 @@ Bluetooth is a payload on userdata, `/data/techo5-linux/bt.tar.gz`, that the ini
 after Wi-Fi. Build the stack's modules in WSL, then the payload:
 
 ```
-FILL=<6.5.5.5 drop>/kernel/mediatek/5.4 \
-  tools/linux/build-cannoli-bt-modules.sh [--source-tarball build/techo5-cannoli-bt-modules-source.tar.xz] <6.5.7.1 drop>/platform.tar <unit>/stock-8349-parts/boot.img <unit>/m0/modules/*.ko
-GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -trimpath -o ../techo5-dot/build/btbridge/btbridge ./cmd/btbridge   # in TECHO5
-python3 tools/linux/build-cannoli-bt-payload.py --unit ../cannoli-<serial>
+FILL=<6.5.5.5 kernel tree> \
+  tools/linux/build-cannoli-bt-modules.sh [--source-tarball build/techo5-cannoli-bt-modules-source.tar.xz] <6.5.7.1 drop>/platform.tar backups/<serial>/m0/u_<N>.bin backups/<serial>/m0/modules/*.ko
+GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -trimpath -o ../../techo5-dot/build/btbridge/btbridge ./cmd/btbridge   # in TECHO5's echod
+python3 tools/linux/build-cannoli-bt-payload.py --unit backups/<serial>
 ```
 
 A root filesystem that is passed on carries these GPL-2.0 modules, so it goes with their source:
@@ -225,6 +391,25 @@ the page's address if it isn't there. With it every CRC matches
 trimmed to what Amazon compiled and has no Bluetooth sources or `scripts/config`, so `FILL` adds the
 files it lacks from the full 6.5.5.5 drop, never replacing one. Plain GCC works: the script hides the
 attributes Amazon's GCC 4.9 didn't have, since genksyms hashes them too.
+
+**Without Amazon's drops.** When the source page can't be reached, the release's
+`techo5-cannoli-bt-modules-source.tar.xz` is the same tree, already filled from 6.5.5.5 (its folder is
+`5.4/`). The scripts unpack `platform.tar` only when `WORK/kernel/mediatek/5.4/Makefile` is missing, and
+use `FILL` only when it is set, so unpack the tarball there and leave `FILL` unset. The first argument is
+then not read, but it is still required, so any word does:
+
+```
+mkdir -p ~/cannoli-kernel-6571/kernel/mediatek
+tar xJf techo5-cannoli-bt-modules-source.tar.xz -C ~/cannoli-kernel-6571/kernel/mediatek
+tools/linux/build-cannoli-hwfixup.sh none backups/<serial>/m0/u_<N>.bin backups/<serial>/m0/modules/*.ko
+tools/linux/build-cannoli-bt-modules.sh none backups/<serial>/m0/u_<N>.bin backups/<serial>/m0/modules/*.ko
+```
+
+The config still comes from the unit's own `boot_a` and every imported CRC is still checked against it.
+On an 8888 unit, with its own `boot_a` and `m0/modules/*.ko`, the hwfixup printed
+`47 imports, every CRC the shipped kernel's` and the Bluetooth modules built too
+([#135](https://github.com/HuskerMinion/techo5-dot/issues/135)). A tree already in `WORK` from the drops is
+used as it is; unpack into another `WORK` to keep both.
 
 Copy the payload over SSH from slot-B Linux and start it (or reboot into slot B):
 
@@ -304,6 +489,16 @@ checkout, `btbridge`, `wmtup` and both root filesystems (the Dot 2's and the Ech
 publishes the kernels, the rescue packages and the Echo Dot 3rd gen's module source with them. The manifest names all of them, with their sha256 and size, and is signed with
 `TECHO5_SIGN_KEY`: that signature is the installer's only check on what it downloads. `SHA256SUMS` is
 published too, for checking a file by hand; nothing signs it, so no installer reads it.
+
+For the Echo Dot 4th and 5th gen, and for the Echo Dot 3rd gen (its 2019 refresh updates from it), the script also
+runs TECHO5's `cmd/mkpack` on their root filesystems and
+publishes `techo5-<board>-files-<version>.pack` and `.idx.gz` beside each tarball: every file compressed
+alone, and the index naming them. A unit with the delta client downloads only the files it does not
+already have and builds its other slot from them; anything that goes wrong there falls back to the
+tarball. `mkmanifest -delta` makes each index again from its tarball and refuses to sign a pair that
+differs, and once the release is published the script downloads both again and rebuilds them against the
+tarball (`mkpack -verify`). The manifest is stamped with an expiry (`-ManifestExpires`, 180 days by
+default): a unit no longer believes it after that, so a release left that long has to be signed again.
 
 ## Where things default
 

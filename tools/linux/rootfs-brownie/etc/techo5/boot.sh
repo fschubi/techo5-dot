@@ -1,9 +1,9 @@
 #!/bin/busybox.static sh
 # Bring the Echo Dot 4th gen (brownie) up, once, from a rootfs slot. Run by busybox init as its sysinit.
 # Brownie's copy of rootfs-cannoli's boot.sh: the ramdisk (init-brownie) has already started the HiFi
-# DSP and bound its i2c bus, so the sound card is up; the speaker plays untuned (echod's paths_brownie.go),
-# so nothing is adopted from system_a; Bluetooth needs a stack built for brownie's 4.9 kernel and is
-# skipped until one is in /usr/lib/techo5/modules.
+# DSP and bound its i2c bus, so the sound card is up; the speaker's tuning is Fire OS's own
+# coefficients, linked at /vendor/etc/audio-algorithms for echod (lib/asp); Bluetooth needs a stack
+# built for brownie's 4.9 kernel and is skipped until one is in /usr/lib/techo5/modules.
 #
 # The Dot 3's boot.sh (rootfs-donut) with the Dot 5's board in place of it: storage is raw NAND under
 # UBI, so userdata is the UBIFS volume ubi0:userdata, which the ramdisk (init-brownie) mounted and moved
@@ -19,6 +19,27 @@ export HOME=/root
 
 STOREDIR=/data/techo5-store
 S=/store/techo5
+# tries_set <text>: write the try counter under the short boot lock (the one slotctl next and commit take),
+# best effort: a lock held for 3 seconds, or no flock, only costs a warning. A boot is never held up.
+tries_set() {
+	(
+		if ( : >> $S/.update.lock.boot ) 2>/dev/null; then
+			exec 8>> $S/.update.lock.boot
+			_n=0
+			while :; do
+				$BB flock -x -n 8 2>/dev/null && break
+				_r=$?
+				_n=$((_n + 1))
+				if [ "$_r" -eq 127 ] || [ "$_n" -gt 3 ]; then
+					echo "tries: warning: the boot lock is not available; writing the counter without it" >&2
+					break
+				fi
+				$BB sleep 1
+			done
+		fi
+		echo "$1" > $S/tries.tmp && $BB mv -f $S/tries.tmp $S/tries
+	)
+}
 
 exec > /dev/kmsg 2>&1
 
@@ -27,6 +48,9 @@ $BB mount -o remount,rw / 2>/dev/null
 $BB chmod 755 / 2>/dev/null
 mounted() { $BB grep -q " $1 " /proc/mounts; }
 mounted /proc || $BB mount -t proc proc /proc
+# Every line of this start is kept: the kernel's limit for /dev/kmsg (10 lines in 5 seconds, then dropped)
+# would lose some, errors too. Back to the limit once the start is done.
+[ -w /proc/sys/kernel/printk_devkmsg ] && echo on > /proc/sys/kernel/printk_devkmsg
 $BB mount -o remount,hidepid=2 /proc 2>/dev/null
 # Users other than root run here (avahi, the receivers, and add-ons, each as a user of its own:
 # TECHO5's feature/addons), and root writes files of fixed names. The kernel's protections, where it has
@@ -38,6 +62,15 @@ for k in protected_symlinks:1 protected_hardlinks:1 protected_fifos:2 protected_
 	[ -w "$f" ] && echo "${k##*:}" > "$f" 2>/dev/null
 done
 [ -w /proc/sys/kernel/dmesg_restrict ] && echo 1 > /proc/sys/kernel/dmesg_restrict
+# Kernel addresses hidden from everyone, root included (as on the Echo Pop); echod's security check wants it.
+[ -w /proc/sys/kernel/kptr_restrict ] && echo 2 > /proc/sys/kernel/kptr_restrict
+# Programs that are not root load no BPF programs of their own (2, or 1 on a kernel that knows only that), and
+# no Magic SysRq key, as TECHO5's Show images do.
+if [ -w /proc/sys/kernel/unprivileged_bpf_disabled ]; then
+	echo 2 > /proc/sys/kernel/unprivileged_bpf_disabled 2>/dev/null ||
+		echo 1 > /proc/sys/kernel/unprivileged_bpf_disabled 2>/dev/null || true
+fi
+[ -w /proc/sys/kernel/sysrq ] && echo 0 > /proc/sys/kernel/sysrq
 mounted /sys || $BB mount -t sysfs sysfs /sys
 mounted /dev || $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null || $BB mount -t tmpfs -o mode=0755 tmpfs /dev
 # /dev/null has to be the device, first thing on the fresh /dev: everything from here on writes to
@@ -56,6 +89,12 @@ $BB mount -t tmpfs -o mode=1777,size=1m tmpfs /dev/shm 2>/dev/null
 mounted /config || $BB mount -t configfs configfs /config 2>/dev/null
 # The ramdisk wrote which slot this is into /run before switching; read it before the tmpfs hides it.
 SLOT=$($BB cat /run/techo5/slot 2>/dev/null)
+# Likewise the flag with which the ramdisk says it finishes an in-place update (init-brownie); the daemon's
+# updater reads it from /run/techo5/inplace and without it never stages one.
+INPLACE=$($BB cat /run/techo5/inplace 2>/dev/null)
+# Taken out of the slot as it is read: it lives on the slot's own disk under the tmpfs, and a later boot by an
+# older ramdisk, which writes none, must not find this one and believe it.
+$BB rm -f /run/techo5/inplace
 # 0755, not the 1777 a tmpfs gets without a mode: root's scripts and the daemon use fixed names in
 # /run (the DHCP script, pid files), and the root filesystem runs users other than root (TECHO5's
 # feature/addons).
@@ -72,6 +111,7 @@ $BB mkdir -p /run/techo5
 # names in /tmp, where a link another user left would be written through as root.
 $BB chmod 700 /run/techo5
 [ -n "$SLOT" ] && echo "$SLOT" > /run/techo5/slot
+[ -n "$INPLACE" ] && echo "$INPLACE" > /run/techo5/inplace
 
 $BB --install -s 2>/dev/null
 for t in slotctl wifi-set to-fireos techo5-net techo5-wlan-mac techo5-bootslot techo5-only; do $BB ln -sfn /usr/local/sbin/$t /usr/sbin/$t; done
@@ -81,8 +121,45 @@ echo 0 > /sys/module/printk/parameters/disable_uart 2>/dev/null
 # the DSP's heap, all at level 6) stays in dmesg.
 echo 5 4 1 7 > /proc/sys/kernel/printk
 
-say() { echo "techo5-brownie boot: $*"; }
+# On a slot on trial, say's lines also go to userdata (BOOTLOG, set below once the store is read).
+BOOTLOG=
+say() {
+	echo "techo5-brownie boot: $*"
+	# No network identifiers on userdata (the log may be shared): addresses and MACs replaced, IPv6 first
+	# (with an IPv4 tail, the full form, then '::' forms, each with its zone) so the MAC and IPv4 rules
+	# never take a piece out of an IPv6 address and leave the rest.
+	[ -z "$BOOTLOG" ] || echo "$($BB cut -d' ' -f1 /proc/uptime) slot $SLOT: $*" |
+		LC_ALL=C $BB sed -E -e 's/([0-9A-Fa-f]{0,4}:){2,7}[0-9]{1,3}(\.[0-9]{1,3}){3}(%[A-Za-z0-9_.-]+)?/<ipv6>/g' -e 's/([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(%[A-Za-z0-9_.-]+)?/<ipv6>/g' -e 's/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*(%[A-Za-z0-9_.-]+)?/<ipv6>/g' -e 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/<mac>/g' -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ipv4>/g' >> "$BOOTLOG" 2>/dev/null
+	return 0
+}
 say "slot $SLOT release $($BB cat /etc/techo5-release 2>/dev/null)"
+
+# --- The restart hold (tools/linux/dsphold), the model with clock (ganache) only: Amazon's driver can leave the
+# audio DSP running over a restart, and the next start then sometimes finds damaged memory. The module acts
+# at the restart itself, so it goes in first of all, for any restart from here on. The plain Dot 4 has the same
+# driver but was never measured: not loaded there. Without it the Dot starts as before, so a failure is a line
+# in the log and no more.
+clock_model() {
+	[ "$($BB cat /proc/idme/device_type_id 2>/dev/null | $BB tr -d '\000 \r\n')" = A2H4LV5GIZ1JFT ] && return 0
+	$BB cat /proc/device-tree/compatible 2>/dev/null | $BB tr '\000' '\n' | $BB grep -q '^amzn,ganache-'
+}
+if clock_model; then
+	err=$($BB insmod /usr/lib/techo5/modules/t5_dsphold.ko 2>&1) ||
+		say "restart hold did not load, starting without it: $(echo "$err" | $BB tr '\n' ' ')"
+fi
+
+# mark_recovery: tells the next start this one left a slot on trial (restart-reason, read and removed
+# above), as root on shared userdata: a symlink already there is removed first, and if it can't be,
+# nothing is written, so a link left in its place is not followed out of /data/techo5-linux.
+mark_recovery() {
+	f=/data/techo5-linux/restart-reason
+	[ -d /data/techo5-linux ] || return 0
+	if [ -L "$f" ]; then
+		$BB rm -f "$f" 2>/dev/null
+		[ -L "$f" ] && return 0
+	fi
+	echo recovery > "$f"
+}
 # The boot slot the LK started (techo5-bootslot), noted now, before anything can write misc.
 [ -x /usr/local/sbin/techo5-bootslot ] &&
 	say "boot slot: $(/usr/local/sbin/techo5-bootslot status 2>&1 | $BB tr '\n' ';')"
@@ -108,12 +185,27 @@ lock_store() {
 	[ ! -L $S ] && $BB chmod 700 $S 2>/dev/null
 	for p in /store $S $S/slots $S/slots/a $S/slots/b $S/firmware $S/firmware/* \
 		$S/modules $S/modules/* $S/audio-algorithms $S/audio-algorithms/* \
+		$S/fireos-audio-algorithms $S/fireos-audio-algorithms/* \
+		$S/vendor-wake $S/vendor-wake/* \
 		$S/.techo5-store $S/active $S/tries $S/slots/*.state; do
 		[ -e "$p" ] && [ ! -L "$p" ] && $BB chmod go-w "$p" 2>/dev/null
 	done
 }
 lock_store
 say "store $([ -e $S/.techo5-store ] && echo mounted || echo unavailable)"
+# A slot on trial keeps its own boot log on userdata as well (techo5-dot#140): these lines otherwise reach
+# the kernel log only, which is gone by the time a trial that never got to ready is looked at from the
+# rescue. They go to the ramdisk's own first-boot.log (init-brownie writes it), uptime first as it writes them,
+# only on a trial, so a slot that is committed writes nothing more there. A link there was removed above
+# with the other logs.
+TRIAL=
+case "$($BB cat $S/slots/$SLOT.state 2>/dev/null)" in
+trial*) [ -n "$SLOT" ] && [ -d /data/techo5-linux ] && TRIAL=1 ;;
+esac
+if [ -n "$TRIAL" ]; then
+	BOOTLOG=/data/techo5-linux/first-boot.log
+	say "on trial ($($BB cat $S/slots/$SLOT.state 2>/dev/null)): this boot's lines are kept in $BOOTLOG"
+fi
 [ -d /data/techo5-linux ] && $BB mkdir -p /data/misc/echolocal
 [ -d /data/misc/echolocal ] && [ ! -L /data/misc/echolocal ] && $BB chmod 700 /data/misc/echolocal
 if [ -d /data/misc/echolocal ] && { [ ! -e /data/misc/echolocal/timezone ] || [ ! -e /data/misc/echolocal/localtime ]; }; then
@@ -156,6 +248,7 @@ if [ -d /usr/share/techo5/models ] && [ -d /data/misc/echolocal ]; then
 	n=0
 	for f in /usr/share/techo5/models/*; do
 		[ -e "/data/misc/echolocal/models/${f##*/}" ] && continue
+		wbase=${f##*/}; [ -e "/data/misc/echolocal/models/${wbase%.*}.removed" ] && continue
 		$BB cp "$f" /data/misc/echolocal/models/ && n=$((n + 1))
 	done
 	[ $n -gt 0 ] && say "wake word models: $n files added from the image"
@@ -238,34 +331,77 @@ ubivol() {
 	done
 	return 1
 }
+adopt_vendor_wake() {
+	local sys=$1 loc= out= rc=0
+	[ -e $S/vendor-wake.on ] || return 0
+	[ -x /usr/local/bin/echod ] || { say "vendor-wake: /usr/local/bin/echod missing"; return 0; }
+	if [ ! -e "$sys/lib/libpryon.so" ]; then
+		say "vendor-wake: no lib/libpryon.so under $sys"
+		return 0
+	fi
+	if [ -r $S/vendor-wake/want ] && [ ! -L $S/vendor-wake/want ]; then
+		loc=$($BB sed 's/[[:space:]]//g; /^$/d' $S/vendor-wake/want 2>/dev/null | $BB tr '\n' ',' | $BB sed 's/,$//')
+	fi
+	out=$($BB timeout -s KILL 120 /usr/local/bin/echod tools vendor-wake-adopt --system "$sys" --store "$S" ${loc:+--locales "$loc"} 2>&1) || rc=$?
+	out=$(printf '%s' "$out" | $BB tr '\n' ' ')
+	if [ $rc -eq 0 ]; then
+		$BB sync
+		say "vendor-wake: ${out:-ok}"
+	else
+		say "vendor-wake: adopt failed (rc=$rc): $out"
+	fi
+}
 adopt_audio() {
-	[ -e $AA/AFE.cfg ] && return 0
+	local need_aa= need_vw=
+	[ -e $AA/AFE.cfg ] || need_aa=1
+	[ -e $S/vendor-wake.on ] && need_vw=1
+	[ -n "$need_aa" ] || [ -n "$need_vw" ] || return 0
 	[ -e $S/.techo5-store ] || return 0
-	vol=$(ubivol system_a) || { say "no system_a volume: the speaker plays untuned"; return 0; }
+	[ -e $S/slot-volumes ] && return 0
+	vol=$(ubivol system_a) || { [ -n "$need_aa" ] && say "no system_a volume: the speaker plays untuned"; return 0; }
 	[ -e /dev/$vol ] || $BB mdev -s
-	/usr/local/bin/ubiblock create /dev/$vol || { say "no block device for system_a: the speaker plays untuned"; return 0; }
 	blk=/dev/ubiblock${vol#ubi}
+	# U-Boot's command line can already have the kernel expose system_a (ubi.block=0,<n>, as it does
+	# system_b for init-brownie's payload), and a second ubiblock --create then fails with EEXIST: use the
+	# kernel's device, and only create (and afterwards remove) one when there is none.
+	made=
+	if [ ! -e /sys/block/${blk#/dev/} ]; then
+		ubiblock --create /dev/$vol || { [ -n "$need_aa" ] && say "no block device for system_a: the speaker plays untuned"; return 0; }
+		made=1
+	fi
 	i=0
 	while [ $i -lt 5 ] && [ ! -b $blk ]; do $BB mdev -s; $BB sleep 1; i=$((i + 1)); done
-	$BB mkdir -p /run/techo5/system_a $AA.new
+	$BB mkdir -p /run/techo5/system_a
+	[ -n "$need_aa" ] && $BB mkdir -p $AA.new
 	if $BB mount -t squashfs -o ro $blk /run/techo5/system_a 2>/run/techo5/system_a.err; then
-		$BB cp /run/techo5/system_a/system/vendor/etc/audio-algorithms/* $AA.new/ 2>/dev/null
+		[ -n "$need_aa" ] && $BB cp /run/techo5/system_a/system/vendor/etc/audio-algorithms/* $AA.new/ 2>/dev/null
+		[ -n "$need_vw" ] && adopt_vendor_wake /run/techo5/system_a/system
 		$BB umount /run/techo5/system_a
 	else
 		say "system_a will not mount: $($BB cat /run/techo5/system_a.err)"
 	fi
-	/usr/local/bin/ubiblock remove /dev/$vol
-	if [ -e $AA.new/AFE.cfg ]; then
-		$BB rm -rf $AA
-		$BB mv $AA.new $AA
-		$BB sync
-		say "audio coefficients adopted from system_a: $($BB ls $AA | $BB wc -l) files"
-	else
-		$BB rm -rf $AA.new
-		say "no audio coefficients on system_a: the speaker plays untuned"
+	[ -n "$made" ] && ubiblock --remove /dev/$vol
+	if [ -n "$need_aa" ]; then
+		if [ -e $AA.new/AFE.cfg ]; then
+			$BB rm -rf $AA
+			$BB mv $AA.new $AA
+			$BB sync
+			say "audio coefficients adopted from system_a: $($BB ls $AA | $BB wc -l) files"
+		else
+			$BB rm -rf $AA.new
+			say "no audio coefficients on system_a: the speaker plays untuned"
+		fi
 	fi
 }
-# adopt_audio is not run on brownie: no tuning is played yet (echod paths_brownie.go, DriverTuning off).
+# On brownie the coefficients are the ones techo5-only saved from Fire OS's system before it made
+# system_a a TECHO5 slot; a unit that still has Fire OS there adopts them as the Dot 5 does. A system_a
+# mounted as a slot is never given a block device: it holds no Fire OS to read.
+if [ ! -e $AA/AFE.cfg ] && [ -e $S/fireos-audio-algorithms/AFE.cfg ]; then
+	AA=$S/fireos-audio-algorithms
+fi
+if ! $BB grep -q '^ubi0:system_a ' /proc/mounts; then
+	adopt_audio
+fi
 lock_store
 if [ -e $AA/AFE.cfg ]; then
 	for v in /vendor /system/vendor; do
@@ -276,10 +412,39 @@ if [ -e $AA/AFE.cfg ]; then
 	say "audio coefficients at /vendor/etc/audio-algorithms"
 fi
 
+# --- A deadline for a slot on trial (techo5-dot#140). From here to ready normally takes under three minutes
+# (association 45 s at most, the lease 54 s, Bluetooth 35 s), and the watcher that restarts a trial that
+# never becomes healthy starts only at ready, so a trial that hangs before it would wait for someone to
+# pull the power, its tries never spent. After READY_DEADLINE seconds without ready it restarts instead:
+# the ramdisk's next boot spends one of the slot's tries (slotctl next), and with none left marks it bad
+# and boots the other slot, or the rescue, which has SSH. busybox init holds a reboot request back until
+# its sysinit (this script) has ended, so this one goes straight to the kernel after a sync (reboot -f), as
+# the ramdisk's own reboot does. Only on a trial: a good slot is never restarted from here (no restart
+# loop). Not while someone holds the daemon off for maintenance (techo5-run's /run/techo5/hold).
+READY_DEADLINE=600
+if [ -n "$TRIAL" ]; then
+	(
+		$BB sleep $READY_DEADLINE
+		[ -e /run/techo5/ready ] && exit 0
+		if [ -e /run/techo5/hold ]; then
+			say "slot $SLOT on trial not ready after ${READY_DEADLINE}s; held for maintenance, not restarting"
+			exit 0
+		fi
+		say "slot $SLOT on trial not ready after ${READY_DEADLINE}s; restarting to leave it"
+		mark_recovery
+		$BB sync
+		$BB sleep 2
+		$BB reboot -f
+	) < /dev/null &
+fi
+
 # --- The same address every boot, before wpa_supplicant (usr/local/sbin/techo5-wlan-mac), then the
 # network: the one set with wifi-set, or the one Fire OS saved (usr/local/sbin/techo5-net).
 [ -e /sys/class/net/wlan0 ] && /usr/local/sbin/techo5-wlan-mac > /dev/null
-IP=$(/usr/local/sbin/techo5-net)
+# T5_V6_EARLY: on a network with no IPv4 at all, stop waiting for a lease once it is plainly IPv6 only
+# (techo5#1063); this boot only logs the address. The rescue and wifi-set wait for IPv4 as before.
+# T5_BOOT_LOG: on a trial, techo5-net keeps its lines and the steps it reaches in the same log.
+IP=$(T5_BOOT_LOG="$BOOTLOG" T5_V6_EARLY=1 /usr/local/sbin/techo5-net)
 say "address ${IP:-none}"
 
 # --- SSH belongs to the daemon (feature/security); here it only gets its places on userdata.
@@ -302,9 +467,9 @@ fi
 # The clock starts in 1970: several time servers, the home's own first, in the background, then ntpd
 # keeps running (as on the Dot 3).
 gw=$($BB route -n 2>/dev/null | $BB awk '$1 == "0.0.0.0" { print $2; exit }')
-own=$($BB head -n 1 /data/misc/echolocal/ntp-server 2>/dev/null | $BB tr -cd 'A-Za-z0-9.:-')
+. /etc/techo5/ntp.sh
 ( n=0
-	until $BB timeout -s KILL 40 $BB ntpd -n -q ${own:+-p "$own"} -p time.cloudflare.com -p time.google.com -p 0.pool.ntp.org -p 1.pool.ntp.org ${gw:+-p "$gw"} > /run/techo5/ntpd.log 2>&1; do
+	until $BB timeout -s KILL 40 $BB ntpd -n -q $(t5_ntp_peers) > /run/techo5/ntpd.log 2>&1; do
 		n=$((n + 1))
 		[ $n -ge 30 ] && { echo "techo5-brownie boot: clock not set yet, no time server answered; ntpd keeps trying" > /dev/kmsg; break; }
 		$BB sleep 60
@@ -314,7 +479,7 @@ own=$($BB head -n 1 /data/misc/echolocal/ntp-server 2>/dev/null | $BB tr -cd 'A-
 		: > /run/techo5/ntp-set
 		echo "techo5-brownie boot: clock $($BB date)" > /dev/kmsg
 	fi
-	exec $BB ntpd -n -S /etc/techo5/ntp-event.sh ${own:+-p "$own"} -p time.cloudflare.com -p time.google.com -p 0.pool.ntp.org -p 1.pool.ntp.org ${gw:+-p "$gw"} > /dev/null 2>&1 ) &
+	t5_ntp_keep ) &
 
 # --- The services' own users (as on the Dot 2 and 3).
 $BB grep -q '^messagebus:' /etc/group || echo 'messagebus:x:101:messagebus' >> /etc/group
@@ -362,6 +527,7 @@ fi
 # --- Everything the daemon needs is there: let it start (techo5-run waits on this).
 $BB touch /run/techo5/ready
 say "ready at $($BB date)"
+[ -w /proc/sys/kernel/printk_devkmsg ] && echo ratelimit > /proc/sys/kernel/printk_devkmsg
 
 # A boot is healthy once the daemon has stayed up for a while: then the slot is committed and the try
 # count in the store (init-brownie counts it) goes back to zero. If it is not, SSH is started here with
@@ -379,7 +545,7 @@ say "ready at $($BB date)"
 	done
 	if [ -n "$healthy" ]; then
 		/usr/local/sbin/slotctl commit > /dev/kmsg 2>&1
-		echo "0 healthy" > $S/tries.tmp && $BB mv -f $S/tries.tmp $S/tries
+		tries_set "0 healthy"
 		$BB sync
 		# And the boot slot: one the LK is still trying (a new boot image, techo5-bootslot install) is
 		# kept; until then the LK counts each start of it and goes back to the other slot after three.
@@ -396,7 +562,22 @@ say "ready at $($BB date)"
 		fi
 		case "$($BB cat $S/slots/$SLOT.state 2>/dev/null)" in
 		trial*)
-			echo "techo5-brownie boot: slot $SLOT on trial never became healthy" > /dev/kmsg
+			# A slot on trial goes back to the good one by itself: init-brownie's next boot asks slotctl,
+			# which leaves a trial whose tries are used up. Nothing else would restart the unit when the
+			# kernel feeds the watchdog until a program opens it and a daemon that never starts never opens
+			# it. A good slot is not restarted here (no restart loop); its failed boots count toward the
+			# rescue instead.
+			# Not while someone holds the daemon off for maintenance (techo5-run's /run/techo5/hold): an
+			# unhealthy trial is then expected, and SSH stays up for the look.
+			if [ -e /run/techo5/hold ]; then
+				echo "techo5-brownie boot: slot $SLOT on trial never became healthy; held for maintenance, not restarting" > /dev/kmsg
+			else
+				echo "techo5-brownie boot: slot $SLOT on trial never became healthy; restarting to leave it" > /dev/kmsg
+				mark_recovery
+				$BB sync
+				$BB sleep 2
+				$BB reboot
+			fi
 			;;
 		*)
 			echo "techo5-brownie boot: daemon not staying up; this boot counts as a failed try" > /dev/kmsg

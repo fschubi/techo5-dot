@@ -15,16 +15,21 @@ What it does, stopping at the first thing not right:
 
   1. finds the unit and what it runs: stock Fire OS in setup mode, rooted Fire OS (slot A), TWRP (slot B)
      or the RAM fastboot, and its Fire OS build
-  2. gates on the build: NS6575/8349 goes on; an older one takes the one-way 8349 upgrade through firebreak,
-     asked for first, unless it already carries 8349's TEE, SCP and MCUPM (on a stock unit firebreak's unlock
-     checks them); a newer one stops. In TWRP the build is read from slot A's system_a (bin/ubiblock, --ubiblock)
+  2. gates on the build: NS6575/8349 and NS65751/8888 go on (8888 carries 8349's TEE, SCP and MCUPM and
+     never takes the upgrade; a stock 8888 unit stops before firebreak's unlock, which would put 8349 in slot
+     A, and is rooted first with firebreak's own 8888 route); an older one takes the one-way 8349 upgrade through firebreak, asked for first,
+     unless it already carries 8349's TEE, SCP and MCUPM (on a stock unit firebreak's unlock checks them);
+     any other newer build stops. In TWRP the build is read from slot A's system_a (bin/ubiblock, --ubiblock)
   3. unlocks (and, on an older build, upgrades) a unit with `firebreak unlock --device cannoli` (`--firebreak`)
   4. backs up every UBI volume but cache and userdata, the four brhgptlk copies, and the Wi-Fi and
      Bluetooth drivers and firmware into backups/<serial>/m0/, each checked against a hash the unit
      computes itself; a rooted 8349 unit whose brhgptlk copies still hold the launch BL2 is asked before
      they are written (8349's image checked first)
   5. builds slot B's image from that backup (tools/linux/build-cannoli-image.py) and the Bluetooth
-     payload (tools/linux/build-cannoli-bt-payload.py)
+     payload (tools/linux/build-cannoli-bt-payload.py). The image needs cannoli_hwfixup.ko, built here
+     (tools/linux/build-cannoli-hwfixup.sh, from the step 4 backup) and never in the release: a real run
+     without it stops after step 4, before slot B is built, unless --no-hwfixup is passed, since slot B
+     would have no sound or LED ring
   6. asks for the name, Wi-Fi and Home Assistant key as install-dot.py does
   7. writes any brhgptlk copies from TWRP, then boot_b from Fire OS, each read back, and unpacks the root
      filesystem and the Bluetooth payload onto userdata
@@ -51,6 +56,7 @@ import tarfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from techo5lib import WIFI_FROM_HELP, take_wifi_from  # noqa: E402
 from techo5lib import (CONSOLE_TECHO5, Adb, Console, Fail, Fastboot, adb_devices, ask, ask_name, ask_wifi, check_gift, confirm,  # noqa: E402
                        default_dir, download_checked, fail, hash_file, interactive, need, new_api_key, note,
                        repo_root, run_main, step, valid_api_key, write_private)
@@ -58,6 +64,9 @@ from techo5lib import wifi_conf as techo5_wifi_conf  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIREBREAK_GUIDE = 'https://github.com/Gamer92000/firebreak/blob/main/docs/cannoli.md'
+# firebreak's cannoli guide where it is kept now (Gamer92000/firebreak redirects there), at its section on
+# Dots on build 8888: which builds its own unlock roots where they stand is that guide's to say.
+FIREBREAK_8888_GUIDE = 'https://github.com/Gamer92000/gamer-firebreak/blob/main/docs/cannoli.md#a-dot-on-build-8888'
 
 
 def _load(name, path):
@@ -71,15 +80,24 @@ def _load(name, path):
 dot = _load('install_dot', os.path.join(HERE, 'install-dot.py'))
 # The board check on a root filesystem tarball, as push-cannoli-rootfs.py makes it.
 push = _load('push_cannoli_rootfs', os.path.join(HERE, 'linux', 'push-cannoli-rootfs.py'))
+# The slot-B image builder, and with it the table of Fire OS builds slot B is built for.
+image_tool = _load('cannoli_image', os.path.join(HERE, 'linux', 'build-cannoli-image.py'))
 
 # ---------------------------------------------------------------------------------------------- the build
 
-# The one Fire OS build TECHO5's slot B is built for: the kernel modules' CRCs and the stock boot FIT
-# are 8349's. Which builds firebreak's unlock works on is firebreak's to say (its cannoli guide).
-# ro.build.version.number is Amazon's long build number.
+# The Fire OS builds TECHO5's slot B is built for, each tied to its stock boot FIT (build-cannoli-image.py's
+# FIRE_OS_BUILDS: name, long build number, version, boot FIT sha256). 8349 and 8888 carry the same BL2,
+# U-Boot, TEE, SCP and MCUPM, and their kernels the same exported-symbol CRCs; slot B is made from the
+# unit's own boot_a, so it runs the unit's own kernel. Which builds firebreak's unlock works on is
+# firebreak's to say (its cannoli guide). ro.build.version.number is Amazon's long build number.
+FIRE_OS_BUILDS = image_tool.FIRE_OS_BUILDS
+ACCEPTED_NAMES = ' or '.join(v[0] for _, v in sorted(FIRE_OS_BUILDS.items()))
+# The build an older unit is upgraded to: 8349, the oldest accepted. Only a build older than it takes the
+# upgrade; 8888 never does here. The firebreak unlock this installer runs (FIREBREAK_PIN) also puts 8349's
+# boot and system in slot A, whatever the unit ran, so a stock 8888 unit stops before it (main(), step 2):
+# only a unit already rooted on 8888 another way (firebreak's own 8888 route) keeps 8888 and its kernel.
 TARGET_BUILD = 8349
-TARGET_NUMBER = 13323246980
-TARGET_NAME = 'NS6575/8349'
+TARGET_NAME, TARGET_NUMBER = FIRE_OS_BUILDS[TARGET_BUILD][:2]
 OTA_NAME = 'update-kindle-cannoli-NS6575_user_8349_0013323246980.bin'
 OTA_MD5 = '0bf96b3cd8fca30fdd12f61208e44d76'
 OTA_PAGE = ('https://ftvdb.com/echo/firmware/com.amazon.cannoli.android.os/'
@@ -103,7 +121,8 @@ PREREQUISITES = {
     'tee1': (647168, 'b3be918bb0e3dd74e5e7b436809bfd83b9667e9ce58c0081e29aa8d78e7199d6'),
     'tee2': (647168, 'b3be918bb0e3dd74e5e7b436809bfd83b9667e9ce58c0081e29aa8d78e7199d6'),
 }
-STOCK_BOOT_SHA256 = '548dd73848cfcc76cb921ec5d8c68438c95886f4fc7187da9fa5f4b7efb8b201'
+# 8349's stock boot FIT, as the upgrade's OTA unpacks it.
+STOCK_BOOT_SHA256 = FIRE_OS_BUILDS[TARGET_BUILD][3]
 
 # The 8349 BL2. The image is 249856 bytes in a 262144-byte partition, and flash_image fills the rest of
 # the last erase block with zeros, so a copy is compared over the image's length only.
@@ -167,8 +186,8 @@ echo "slot a: $(cat $S/slots/a/etc/techo5-release)"
 
 def build_of(props):
     """The Fire OS build a unit runs, as (build id, long number), from its build props; either is None
-    when it cannot be read. The id is in the display id (NS6575/8349) or the version name; the long
-    number is ro.build.version.number (13323246980 for 8349)."""
+    when it cannot be read. The id is in the display id (NS6575/8349, NS65751/8888) or the version name; the
+    long number is ro.build.version.number (13323246980 for 8349)."""
     build = None
     for key in ('ro.build.display.id', 'ro.build.version.name', 'ro.build.version.incremental', 'ro.build.fingerprint'):
         m = re.search(r'NS\d{4,5}[/_](?:user_)?(\d{4,5})\b', props.get(key, ''))
@@ -186,17 +205,28 @@ def build_of(props):
     return build, number
 
 
-def gate(build, number):
-    """What the build means for the install: 'ok' (8349), 'upgrade' (older, takes the one-way 8349
-    upgrade), 'newer' (stop: TECHO5's slot B is built for 8349's kernel) or 'unknown' (stop: nothing to go by). The
-    id decides when known; the long number otherwise, compared with 8349's."""
+def accepted(build, number):
+    """The FIRE_OS_BUILDS key of the build a unit runs, or None when it is not one of them. The id decides
+    when known; the long number otherwise."""
     if build is not None:
-        if build == TARGET_BUILD:
-            return 'ok'
+        return build if build in FIRE_OS_BUILDS else None
+    if number is not None:
+        for key, v in FIRE_OS_BUILDS.items():
+            if v[1] == number:
+                return key
+    return None
+
+
+def gate(build, number):
+    """What the build means for the install: 'ok' (one of FIRE_OS_BUILDS: 8349 or 8888), 'upgrade' (older
+    than 8349, takes the one-way 8349 upgrade), 'newer' (stop: newer than 8349 and not accepted, so 8888
+    never upgrades) or 'unknown' (stop: nothing to go by). The id decides when known; the long number
+    otherwise, compared with 8349's."""
+    if accepted(build, number) is not None:
+        return 'ok'
+    if build is not None:
         return 'upgrade' if build < TARGET_BUILD else 'newer'
     if number is not None:
-        if number == TARGET_NUMBER:
-            return 'ok'
         return 'upgrade' if number < TARGET_NUMBER else 'newer'
     return 'unknown'
 
@@ -206,8 +236,8 @@ def build_text(build, number):
         return 'an unknown build'
     if build is None:
         return 'build number %d' % number
-    if build == TARGET_BUILD:
-        return 'Fire OS 6.5.7.5 (%s)' % TARGET_NAME
+    if build in FIRE_OS_BUILDS:
+        return 'Fire OS %s (%s)' % (FIRE_OS_BUILDS[build][2], FIRE_OS_BUILDS[build][0])
     if build in OLDER_BUILDS:
         return 'Fire OS %s (%d)' % (OLDER_BUILDS[build], build)
     return 'build %d' % build
@@ -594,7 +624,7 @@ def _firebreak_on_pty(cmd, cwd, pty, env=None):
 
 
 def check_bundle(bundle, serial):
-    """firebreak's per-unit bundle: built for this serial and for 8349."""
+    """firebreak's per-unit bundle: built for this serial and for one of FIRE_OS_BUILDS."""
     path = os.path.join(bundle or '', 'bundle.json')
     if not bundle or not os.path.exists(path):
         fail('no firebreak bundle for %s%s. It comes from cannoli-os-builder and the TWRP builder on an x86-64 '
@@ -602,9 +632,10 @@ def check_bundle(bundle, serial):
              % (serial, ' at %s' % bundle if bundle else ''))
     with open(path) as f:
         m = json.load(f)
-    if m.get('product') != 'cannoli' or m.get('serial') != serial or m.get('build') != TARGET_NAME:
+    names = [v[0] for v in FIRE_OS_BUILDS.values()]
+    if m.get('product') != 'cannoli' or m.get('serial') != serial or m.get('build') not in names:
         fail('%s is for %s %s on %s, not this cannoli %s on %s' % (path, m.get('product'), m.get('serial'), m.get('build'),
-                                                                      serial, TARGET_NAME))
+                                                                      serial, ACCEPTED_NAMES))
     if m.get('adb') != 'keyless':
         # firebreak refuses it before it writes anything, but only after the power prompts: said here first.
         fail('%s has no "adb": "keyless": it comes from a cannoli-os-builder before 74903ad, which baked the build '
@@ -636,6 +667,22 @@ def check_bl2_image(path):
         fail("%s is not 8349's brhgptlk (sha256 %s expected). Nothing was written." % (path, BRHGPTLK_SHA256))
 
 
+def check_boot_a(boot_a, build, number):
+    """Slot A's boot FIT, cut from the boot_a backup: the stock FIT of the build the unit runs, which slot B
+    is made from. Any other accepted build's FIT is refused too: slot B would boot a kernel that is not the
+    one whose modules and firmware the backup took."""
+    key = accepted(build, number)
+    if key is None:
+        fail('the Fire OS build of the unit (%s) is not %s; nothing was written' % (build_text(build, number), ACCEPTED_NAMES))
+    name, want = FIRE_OS_BUILDS[key][0], FIRE_OS_BUILDS[key][3]
+    got = hashlib.sha256(boot_a).hexdigest() if boot_a else None
+    if got != want:
+        other = [v[0] for k, v in FIRE_OS_BUILDS.items() if v[3] == got]
+        fail("boot_a is not Fire OS %s's stock boot FIT, the build the unit runs%s. Slot B is made from it, so "
+             "it must be that build's own. Nothing was written."
+             % (name, " (it is %s's)" % other[0] if other else ''))
+
+
 def check_cannoli(serial, props):
     if 'cannoli' not in (props.get('ro.product.device', ''), props.get('ro.build.product', '')):
         fail('%s is %r, not an Echo Dot 5th gen (cannoli); nothing more was written' % (serial, props.get('ro.product.device')))
@@ -663,6 +710,42 @@ def ask_upgrade(a):
             note(line)
     else:
         confirm(a.accept_efuse, lines, 'UPGRADE')
+
+
+def ask_8349(a):
+    """Before firebreak's unlock on a unit whose build can't be read (adb unauthorized or offline): that
+    unlock puts Fire OS 8349 in slot A whatever the unit runs, and an 8888 unit would be taken back to 8349,
+    so it is accepted in so many words, `8349` typed or --accept-8349, not the generic yes. Anything else,
+    end of input or nobody at the terminal stops with nothing written and firebreak not run. A dry run says
+    it and asks nothing."""
+    lines = ["The Fire OS build of %s can't be read before firebreak's unlock (its adb takes no key)." % a.serial,
+             "firebreak's unlock, as this installer runs it, puts Fire OS %s in slot A whatever the unit runs." % TARGET_NAME,
+             'A unit on NS65751/8888 would be taken back to 8349. To keep 8888, stop here and root it first with',
+             "firebreak's own route (%s), then run this installer again." % FIREBREAK_8888_GUIDE]
+    if a.dry_run:
+        for line in lines:
+            note(line)
+        note('a run asks for 8349 to be typed here (or --accept-8349) before firebreak starts')
+        return
+    if a.accept_8349:
+        for line in lines:
+            note(line)
+        note('--accept-8349: going on')
+        return
+    if not interactive():
+        fail("%s's build can't be read, and firebreak's unlock puts Fire OS %s in slot A whatever the unit runs "
+             "(an 8888 unit would be taken back to 8349; to keep 8888 root it with firebreak's own route, %s). "
+             'Nobody is at the terminal to accept that: run it on a terminal and type 8349, or pass --accept-8349. '
+             'Nothing was written and firebreak was not run.' % (a.serial, TARGET_NAME, FIREBREAK_8888_GUIDE))
+    print()
+    for line in lines:
+        print('   ' + line)
+    try:
+        answer = input('   Type 8349 to have Fire OS 8349 put in slot A and go on: ')
+    except EOFError:
+        answer = ''
+    if answer.strip() != '8349':
+        fail('stopped: Fire OS 8349 was not accepted. Nothing was written and firebreak was not run.')
 
 
 # Fire OS's build props, from slot A's system_a (SquashFS on UBI) in TWRP: a ubiblock device over the
@@ -856,7 +939,8 @@ def flash_brhgptlk(unit, image, dry_run):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)  # a cut-short --accept-8349 must not count as consent
     ap.add_argument('--serial', help="the unit's USB serial (adb devices, or fastboot devices with the action button held)")
     ap.add_argument('--unit', help="the unit's folder: bundle/, stock-8349-parts/, builds/ (default ../cannoli-<serial>)")
     ap.add_argument('--bundle', help="firebreak's bundle for this unit (default <unit>/bundle)")
@@ -867,13 +951,21 @@ def main():
     ap.add_argument('--accept-efuse', action='store_true', help="answer the one-way 8349 upgrade's question with yes")
     ap.add_argument('--ubiblock', default=os.path.join(repo_root(), 'bin', 'ubiblock'),
                     help="cmd/ubiblock built for the unit, to read slot A's Fire OS build from TWRP (default bin/ubiblock)")
+    ap.add_argument('--accept-8349', action='store_true',
+                    help="where the unit's build can't be read before firebreak's unlock (adb unauthorized or "
+                         "offline), accept that the unlock puts Fire OS 8349 in slot A whatever the unit runs "
+                         "(an 8888 unit is taken back to 8349); the same as typing 8349 when asked")
     ap.add_argument('--accept-bl2', action='store_true',
                     help="answer the question before a rooted 8349 unit's brhgptlk copies are written with yes")
     ap.add_argument('--drop-slot-b', action='store_true',
                     help='answer the question before an earlier slot b is removed to make room with yes')
     ap.add_argument('--rootfs', help="build-dot-rootfs.py --board cannoli's tarball (default build/techo5-cannoli-rootfs.tar.gz)")
     ap.add_argument('--rescue-only', action='store_true', help='no root filesystem: slot B boots the rescue environment')
-    ap.add_argument('--hwfixup', help='cannoli_hwfixup.ko (default build/cannoli-hwfixup/, else <unit>/builds/)')
+    ap.add_argument('--hwfixup', help='cannoli_hwfixup.ko (default build/cannoli-hwfixup/, else <unit>/builds/); '
+                    'a real run stops without one (tools/linux/build-cannoli-hwfixup.sh)')
+    ap.add_argument('--no-hwfixup', action='store_true',
+                    help='build slot B without cannoli_hwfixup.ko: it boots with no speaker, microphones, wake word '
+                         'or LED ring (#132)')
     ap.add_argument('--hwfixup-args', default='',
                     help="the module's parameters at boot, e.g. ring=/soc/i2c@10019100/lp5036@31 (#780)")
     ap.add_argument('--no-bluetooth', action='store_true', help='leave out the Bluetooth payload')
@@ -881,6 +973,7 @@ def main():
     ap.add_argument('--key-file', help='where the Home Assistant key is kept (default backups/<serial>/home-assistant.key)')
     ap.add_argument('--wifi', '--wifi-ssid', dest='wifi_ssid', help="a Wi-Fi network instead of the one Fire OS saved")
     ap.add_argument('--wifi-passphrase-file', help='a file holding the --wifi passphrase')
+    ap.add_argument('--wifi-from', metavar='ADDRESS', help=WIFI_FROM_HELP)
     ap.add_argument('--ssh-key', help='an SSH public key allowed to log in as root')
     ap.add_argument('--wake-words', default='okay_nabu,hey_jarvis,hey_mycroft,alexa,' + ','.join(dot.EXTRA_MODELS))
     ap.add_argument('--for-someone-else', action='store_true',
@@ -895,8 +988,9 @@ def main():
     a = ap.parse_args()
     # --ssh-key is refused here too: the daemon's first run wipes the state directory's ssh/ the first time
     # it sees the marker, so a key written with it would be gone by the first SSH login.
-    check_gift(a, **{'--name': a.name, '--wifi': a.wifi_ssid, '--wifi-passphrase-file': a.wifi_passphrase_file,
-                     '--key-file': a.key_file, '--ssh-key': a.ssh_key})
+    check_gift(a, **{'--name': a.name, '--wifi': a.wifi_ssid, '--wifi-from': a.wifi_from,
+                     '--wifi-passphrase-file': a.wifi_passphrase_file, '--key-file': a.key_file, '--ssh-key': a.ssh_key})
+    take_wifi_from(a, 'wifi_ssid')
     if a.for_someone_else and a.rescue_only:
         fail("--for-someone-else needs the root filesystem: the rescue environment has no setup of its own")
     need(a.adb, 'install the Android platform tools (adb)')
@@ -904,6 +998,8 @@ def main():
         a.firebreak = None
     ssh_key = None
     if a.ssh_key:
+        if not os.path.isfile(os.path.expanduser(a.ssh_key)):
+            fail('nothing at %s' % a.ssh_key)
         with open(os.path.expanduser(a.ssh_key)) as f:
             ssh_key = f.read().strip()
         if not ssh_key.startswith(('ssh-', 'ecdsa-', 'sk-')) or len(ssh_key.split()) < 2:
@@ -924,6 +1020,8 @@ def main():
                                         if not units else 'several are: ' + ', '.join(u[0] for u in units)))
         a.serial = units[0][0]
     a.unit = os.path.abspath(a.unit or os.path.join(os.path.dirname(repo_root()), 'cannoli-' + a.serial))
+    # Said before anything touches the unit: without the module slot B comes up with no sound card and no ring.
+    hwfixup = find_hwfixup(a, repo_root())
     bundle = a.bundle or os.path.join(a.unit, 'bundle')
     if a.bundle:
         check_bundle(a.bundle, a.serial)
@@ -954,10 +1052,11 @@ def main():
         fail('adb does not see %s (state %r). With D+, D- and GND soldered to USB (plugged into a port on the '
              'computer rather than a hub) and the 15 V adapter in, a rooted unit shows on adb, and most stock ones '
              'do. A factory unit on the 2022 launch firmware may not show at all, only its preloader (0e8d:2000) for '
-             'a moment at power-on. For one of those, %sOnce firebreak finishes rooting Fire OS 8349 in slot A, run '
-             'this installer again. Otherwise, nothing on USB at all means the solder joints, a USB hub in between, '
+             'a moment at power-on. For one of those, %sThat unlock puts Fire OS 8349 in slot A whatever the unit '
+             'runs: a unit on NS65751/8888 that should keep it is rooted with firebreak\'s own route instead (%s). '
+             'Once firebreak finishes rooting Fire OS in slot A, run this installer again. Otherwise, nothing on USB at all means the solder joints, a USB hub in between, '
              'or the preloader fallback (Volume-Up and action held for about 30 s). Nothing was written.'
-             % (a.serial, adb_state, run))
+             % (a.serial, adb_state, run, FIREBREAK_8888_GUIDE))
     twrp = adb_state == 'recovery'
     stage = '/tmp/techo5' if twrp else '/data/local/tmp/techo5'
     unit = Unit(adb, stage)
@@ -988,15 +1087,16 @@ def main():
         if all(pre.values()):
             verdict = 'ok'
         else:
-            # A TEE that isn't 8349's may be older, which the upgrade is for, or newer (NS65751/8888), which the
-            # upgrade would take back. TWRP's getprop answers for TWRP, so the build is read from slot A's
-            # system_a, and the upgrade is offered only for a build it names as older.
+            # A TEE that isn't 8349's may be older, which the upgrade is for, or newer than any build here,
+            # which the upgrade would take back (8888's is 8349's, so an 8888 unit passes above). TWRP's
+            # getprop answers for TWRP, so the build is read from slot A's system_a, and the upgrade is
+            # offered only for a build it names as older.
             build, number = build_of(system_a_props(unit, a.ubiblock))
             verdict = gate(build, number)
             note('system_a: %s' % build_text(build, number))
             if verdict == 'ok':
-                fail('%s\'s system_a says 8349 but its protected volumes are not 8349\'s (%s); nothing was written'
-                     % (a.serial, ', '.join(k for k, v in pre.items() if not v)))
+                fail('%s\'s system_a says %s but its protected volumes are not 8349\'s (%s); nothing was written'
+                     % (a.serial, build_text(build, number), ', '.join(k for k, v in pre.items() if not v)))
             if verdict == 'unknown':
                 fail('%s\'s TEE is not 8349\'s, and the Fire OS build in its system_a cannot be read (is %s cmd/ubiblock '
                      'built for the unit? building.md). The build may be older than %s, or newer, and the upgrade would '
@@ -1009,20 +1109,33 @@ def main():
             # An older build may already carry 8349's TEE, SCP and MCUPM (6574.1/8149 and 8138 have), which
             # stock adb can't read. firebreak's unlock checks them: it roots such a unit with no upgrade.
             verdict = 'older'
+        if state == 'stock' and accepted(build, number) not in (None, TARGET_BUILD):
+            # The firebreak unlock this installer runs (FIREBREAK_PIN) writes 8349's boot image and a rooted
+            # 8349 system into slot A whatever the unit runs. An 8888 unit stops here with nothing written; once
+            # rooted where it stands by firebreak's own route, it comes back as a rooted unit and keeps 8888.
+            fail('%s runs %s. The firebreak unlock this installer runs would put Fire OS %s in slot A, over this '
+                 'build\'s boot image and system. To keep %s, root the unit first with firebreak\'s own route: its '
+                 'cannoli guide (%s) says which builds that route roots and how. Then run this installer again; on '
+                 'a rooted unit it runs no unlock and keeps the build slot A has. Nothing was written.'
+                 % (a.serial, build_text(build, number), TARGET_NAME, FIRE_OS_BUILDS[accepted(build, number)][0],
+                    FIREBREAK_8888_GUIDE))
         if state == 'rooted':
             unit.setup_busybox(busybox)
             pre = prerequisites_8349(unit)
             if verdict == 'ok' and not all(pre.values()):
-                fail('%s says 8349 but its protected volumes are not 8349\'s (%s); nothing was written'
-                     % (a.serial, ', '.join(k for k, v in pre.items() if not v)))
+                fail('%s says %s but its protected volumes are not 8349\'s (%s); nothing was written'
+                     % (a.serial, build_text(build, number), ', '.join(k for k, v in pre.items() if not v)))
     if verdict == 'newer':
-        fail('%s runs a Fire OS newer than %s. TECHO5\'s slot B is built for %s: its kernel modules\' CRCs and '
-             'the stock boot FIT are that build\'s. Nothing was written. For which builds firebreak\'s unlock works '
-             'on, see its cannoli guide (%s). Keep the unit off Wi-Fi so it takes no further update.' % (a.serial, TARGET_NAME, TARGET_NAME, FIREBREAK_GUIDE))
+        fail('%s runs a Fire OS newer than %s that TECHO5 does not take: its slot B is built for %s only, '
+             'whose kernels and stock boot FITs it knows. Nothing was written. For which builds firebreak\'s '
+             'unlock works on, see its cannoli guide (%s). Keep the unit off Wi-Fi so it takes no further update.'
+             % (a.serial, TARGET_NAME, ACCEPTED_NAMES, FIREBREAK_GUIDE))
     if verdict == 'unknown':
         fail('the Fire OS build of %s cannot be read (%s); nothing was written' % (a.serial, props))
     if verdict == 'upgrade':
         ask_upgrade(a)
+    if verdict == 'unread':
+        ask_8349(a)
 
     # ---------------------------------------------------------------------------------------- 3
     if state == 'stock' or verdict == 'upgrade':
@@ -1051,7 +1164,7 @@ def main():
         # The unit firebreak unlocked is read again: what adb shows now is what slot B is written for.
         check_cannoli(a.serial, props)
         if gate(*build_of(props)) != 'ok' or not all(prerequisites_8349(unit).values()):
-            fail('%s still does not run %s; nothing more was written' % (a.serial, TARGET_NAME))
+            fail('%s still does not run %s; nothing more was written' % (a.serial, ACCEPTED_NAMES))
         state = 'rooted'
     if props.get('ro.boot.slot_suffix') not in ('_a', ''):
         fail('Fire OS runs from slot %r; slot B is written from slot A' % props.get('ro.boot.slot_suffix'))
@@ -1067,9 +1180,8 @@ def main():
         if name not in files:
             fail('the unit has no %s volume' % name)
     with open(files['boot_a'], 'rb') as f:
-        boot_a = fit_image(f.read())
-    if not boot_a or hashlib.sha256(boot_a).hexdigest() != STOCK_BOOT_SHA256:
-        fail("boot_a is not Fire OS 8349's stock boot FIT: firebreak's slot A always is. Nothing was written.")
+        check_boot_a(fit_image(f.read()), *build_of(props))
+    need_hwfixup(a, hwfixup, m0)
     bl2 = {}
     for name in BRHGPTLK:
         with open(files[name], 'rb') as f:
@@ -1124,14 +1236,15 @@ def main():
     builds = os.path.join(root, 'builds')
     os.makedirs(builds, exist_ok=True)
     image = os.path.join(builds, 'techo5-cannoli-boot_b.img')
-    hwfixup = a.hwfixup or first_file(os.path.join(repo_root(), 'build', 'cannoli-hwfixup', 'cannoli_hwfixup.ko'),
-                                      os.path.join(a.unit, 'builds', 'cannoli_hwfixup.ko'))
     cmd = [sys.executable, os.path.join(HERE, 'linux', 'build-cannoli-image.py'), '--unit', root, '--inputs', a.inputs,
            '--boot', files['boot_a'], '--uboot', files['uboot_b'], '-o', image]
     if hwfixup:
         cmd += ['--hwfixup', hwfixup]
         if a.hwfixup_args:
             cmd += ['--hwfixup-args', a.hwfixup_args]
+    else:
+        # build-cannoli-image.py would take build/cannoli-hwfixup/ by itself: point it at nothing.
+        cmd += ['--hwfixup', os.path.join(builds, 'no-hwfixup.ko')]
     run_tool(cmd, 'the slot-B image')
     with open(image, 'rb') as f:
         if not is_techo5_fit(f.read()):
@@ -1177,6 +1290,8 @@ def main():
         print('\nDry run: checks, backups and builds done; nothing written to %s.' % a.serial)
         print('  backup:          %s' % m0)
         print('  slot-B image:    %s' % image)
+        print('  hwfixup:         %s' % (hwfixup or ('none (--no-hwfixup)' if a.no_hwfixup else
+                                                   'none yet: a real run needs it (tools/linux/build-cannoli-hwfixup.sh)')))
         print('  Bluetooth:       %s' % (bt or 'none'))
         print('  root filesystem: %s' % (rootfs or 'none'))
         if flash_brhgptlk_needed:
@@ -1451,7 +1566,9 @@ def identity(a, adb, root):
                 fail('%s has no saved Wi-Fi network: pass --wifi, or --for-someone-else to leave the network to '
                      'Improv over Bluetooth' % a.serial)
             ssid = ask('Wi-Fi network name')
-        if a.wifi_passphrase_file:
+        if a.wifi_copied:
+            wifi_conf = a.wifi_copied
+        elif a.wifi_passphrase_file:
             with open(a.wifi_passphrase_file, encoding='utf-8-sig') as f:
                 wifi_conf = techo5_wifi_conf(ssid, f.read().rstrip('\r\n'))
         else:
@@ -1491,6 +1608,51 @@ def write_bytes(path, data):
     with open(tmp, 'wb') as f:
         f.write(data)
     os.replace(tmp, path)
+
+
+HWFIXUP_MISSING = ('without it slot B boots with no speaker, microphones, wake word or LED ring (#132). It is never '
+                   'in the release: tools/linux/build-cannoli-hwfixup.sh builds it into build/cannoli-hwfixup/ '
+                   '(docs/building.md, "Kernel modules"), from the unit\'s stock boot FIT and modules in the backup '
+                   'this installer takes (backups/<serial>/m0/), or pass --hwfixup <file>')
+
+
+def find_hwfixup(a, repo):
+    """The cannoli_hwfixup.ko slot B is built with: --hwfixup, else build/cannoli-hwfixup/, else <unit>/builds/;
+    None with --no-hwfixup or when there is none yet (said here; need_hwfixup() stops a real run once the backup
+    it is built from is taken). Without the module U-Boot's disabled nodes stay disabled on a slot-B boot: no
+    sound card and no LED ring. build-cannoli-image.py takes an image without it with only a note."""
+    if a.hwfixup and a.no_hwfixup:
+        fail('--hwfixup and --no-hwfixup cannot go together. Nothing was written.')
+    if a.no_hwfixup and a.hwfixup_args:
+        fail('--hwfixup-args is for cannoli_hwfixup.ko, and --no-hwfixup leaves it out: give one or the other. '
+             'Nothing was written.')
+    if a.hwfixup:
+        if not os.path.isfile(a.hwfixup):
+            fail('no %s (--hwfixup). Nothing was written.' % a.hwfixup)
+        return a.hwfixup
+    if a.no_hwfixup:
+        note('--no-hwfixup: slot B is built without cannoli_hwfixup.ko, so it has no speaker, microphones, wake '
+             'word or LED ring')
+        return None
+    places = (os.path.join(repo, 'build', 'cannoli-hwfixup', 'cannoli_hwfixup.ko'),
+              os.path.join(a.unit, 'builds', 'cannoli_hwfixup.ko'))
+    found = first_file(*places)
+    if not found:
+        note('no cannoli_hwfixup.ko (%s): %s. %s' % (
+            ' or '.join(places), HWFIXUP_MISSING,
+            'This dry run goes on without it.' if a.dry_run else
+            'This run stops once the backup is taken, before slot B is built or anything is written to it.'))
+    return found
+
+
+def need_hwfixup(a, hwfixup, m0):
+    """A real run stops here without the module, unless --no-hwfixup: after the backup it is built from, before
+    slot B is built, the BL2 question or anything written for TECHO5."""
+    if hwfixup or a.no_hwfixup or a.dry_run:
+        return
+    fail('no cannoli_hwfixup.ko: %s. The backup is in %s now (the boot_a row of ubi-sha256.txt names the stock boot '
+         'FIT, and modules/ holds the stock modules): build the module from it and run this again. --no-hwfixup '
+         'installs without it anyway. Slot B was not written.' % (HWFIXUP_MISSING, m0))
 
 
 def first_file(*paths):

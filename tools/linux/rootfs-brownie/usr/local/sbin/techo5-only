@@ -26,6 +26,71 @@ WORK=/run/techo5/techo5-only
 die() { echo "techo5-only: $*" >&2; exit 1; }
 say() { echo "techo5-only: $*"; }
 
+# The update lock and the move gate (design U10; see slotctl). Taken before anything is written. fds 7 and 8
+# are kept clear of 9 (this script's own misc lock). T5_LOCK_FD names an inherited descriptor of the lock.
+LOCK_WAIT=${T5_LOCK_WAIT:-30}
+BOOT_WAIT=${T5_BOOT_LOCK_WAIT:-3}
+gate_check() {
+	if [ -e "$S/migrating-618" ] || [ -L "$S/migrating-618" ]; then
+		die "a move to Linux 6.18 is in progress (migrating-618); nothing was changed"
+	fi
+}
+flock_try() {
+	if command -v flock > /dev/null 2>&1; then flock -x -n "$1"
+	elif [ -x /bin/busybox.static ]; then /bin/busybox.static flock -x -n "$1"
+	else return 127; fi
+}
+flock_fd() {
+	flock_try "$1"; _r=$?
+	[ "$_r" -eq 127 ] && return 127
+	_t=0
+	while [ "$_r" -ne 0 ]; do
+		[ "$_t" -lt "$2" ] || return 1
+		sleep 1; _t=$((_t + 1))
+		flock_try "$1"; _r=$?
+	done
+	return 0
+}
+same_file() {
+	local a b
+	a=$(stat -L -c '%d:%i' "/proc/self/fd/$2" 2> /dev/null) || return 1
+	b=$(stat -c '%d:%i' "$1" 2> /dev/null) || return 1
+	[ -n "$a" ] && [ "$a" = "$b" ]
+}
+take_update_lock() {
+	local rc=0
+	gate_check
+	if [ -n "$T5_LOCK_FD" ]; then
+		case "$T5_LOCK_FD" in *[!0-9]*) die "T5_LOCK_FD is not a descriptor number; nothing was changed" ;; esac
+		[ -e "$S/.update.lock" ] && same_file "$S/.update.lock" "$T5_LOCK_FD" ||
+			die "T5_LOCK_FD does not refer to $S/.update.lock; nothing was changed"
+		# Must be the holder's own open description (a lock try succeeds at once there), not an unlocked one.
+		flock_try "$T5_LOCK_FD" || die "T5_LOCK_FD is not a held update lock; nothing was changed"
+	else
+		( umask 077; : >> "$S/.update.lock" ) 2> /dev/null || die "cannot create $S/.update.lock; nothing was changed"
+		exec 7>> "$S/.update.lock"
+		flock_fd 7 "$LOCK_WAIT" || rc=$?
+		case $rc in
+		0) ;;
+		127) die "no flock on this system: cannot take the update lock; nothing was changed" ;;
+		*) die "the update lock is held by another update; waited $LOCK_WAIT seconds; nothing was changed" ;;
+		esac
+		T5_LOCK_FD=7; export T5_LOCK_FD
+	fi
+	gate_check
+}
+# The boot class (status, mark-good): the short boot lock only, and a boot is never blocked for want of it.
+take_boot_lock() {
+	local rc=0
+	( umask 077; : >> "$S/.update.lock.boot" ) 2> /dev/null || return 0
+	exec 8>> "$S/.update.lock.boot"
+	flock_fd 8 "$BOOT_WAIT" || rc=$?
+	case $rc in
+	0 | 127) ;;
+	*) echo "$(basename "$0"): warning: the boot lock is held by another process; waited $BOOT_WAIT seconds; going on without it" >&2 ;;
+	esac
+}
+
 vol() {
 	local v
 	for v in /sys/class/ubi/ubi0_*; do
@@ -59,13 +124,39 @@ if [ "$1" != --yes ]; then
 	read -r answer
 	[ "$answer" = yes ] || die "nothing changed"
 fi
+take_update_lock
 mkdir -p -m 0700 $WORK
 
-# 1. Fire OS's speaker coefficients, while system_a still holds Fire OS.
+adopt_vendor_wake() {
+	local sys=$1 loc= out= rc=0
+	[ -e $S/vendor-wake.on ] || return 0
+	[ -x /usr/local/bin/echod ] || { say "1. vendor-wake: /usr/local/bin/echod missing"; return 0; }
+	if [ ! -e "$sys/lib/libpryon.so" ]; then
+		say "1. vendor-wake: no lib/libpryon.so under $sys"
+		return 0
+	fi
+	if [ -r $S/vendor-wake/want ] && [ ! -L $S/vendor-wake/want ]; then
+		loc=$(sed 's/[[:space:]]//g; /^$/d' $S/vendor-wake/want 2>/dev/null | tr '\n' ',' | sed 's/,$//') || loc=
+	fi
+	out=$(timeout -s KILL 120 /usr/local/bin/echod tools vendor-wake-adopt --system "$sys" --store "$S" ${loc:+--locales "$loc"} 2>&1) || rc=$?
+	out=$(printf '%s' "$out" | tr '\n' ' ')
+	if [ $rc -eq 0 ]; then
+		sync
+		say "1. vendor-wake: ${out:-ok}"
+	else
+		say "1. vendor-wake: adopt failed (rc=$rc): $out"
+	fi
+}
+
+# 1. Fire OS's speaker coefficients (and vendor-wake when enabled), while system_a still holds Fire OS.
 SA=$(vol system_a) || die "no system_a volume"
+need_aa=
+need_vw=
+[ -e $S/fireos-audio-algorithms/AFE.cfg ] || need_aa=1
+[ -e $S/vendor-wake.on ] && need_vw=1
 if mounted_b; then
 	say "1. system_a is already the store's slot b"
-elif [ -e $S/fireos-audio-algorithms/AFE.cfg ]; then
+elif [ -z "$need_aa" ] && [ -z "$need_vw" ]; then
 	say "1. Fire OS's speaker coefficients are already in the store"
 elif ! head4=$(od -An -c -N 4 $SA) || [ -z "$head4" ]; then
 	die "system_a could not be read; nothing changed"
@@ -82,24 +173,32 @@ else
 		i=0
 		while [ $i -lt 5 ] && [ ! -b $blk ]; do mdev -s 2>/dev/null; sleep 1; i=$((i + 1)); done
 	fi
-	rm -rf $S/fireos-audio-algorithms.new
-	mkdir -p $WORK/system_a $S/fireos-audio-algorithms.new
+	mkdir -p $WORK/system_a
+	if [ -n "$need_aa" ]; then
+		rm -rf $S/fireos-audio-algorithms.new
+		mkdir -p $S/fireos-audio-algorithms.new
+	fi
 	if ! mount -t squashfs -o ro $blk $WORK/system_a; then
 		[ -z "$made" ] || ubiblock --remove $SA
-		rm -rf $S/fireos-audio-algorithms.new
+		[ -z "$need_aa" ] || rm -rf $S/fireos-audio-algorithms.new
 		die "Fire OS's system would not mount; nothing changed"
 	fi
-	cp $WORK/system_a/system/vendor/etc/audio-algorithms/* $S/fireos-audio-algorithms.new/ 2>/dev/null || true
+	[ -z "$need_aa" ] || cp $WORK/system_a/system/vendor/etc/audio-algorithms/* $S/fireos-audio-algorithms.new/ 2>/dev/null || true
+	[ -z "$need_vw" ] || adopt_vendor_wake $WORK/system_a/system
 	umount $WORK/system_a
 	[ -z "$made" ] || ubiblock --remove $SA
-	[ -e $S/fireos-audio-algorithms.new/AFE.cfg ] || {
-		rm -rf $S/fireos-audio-algorithms.new
-		die "no speaker coefficients in Fire OS's system (vendor/etc/audio-algorithms); nothing changed"
-	}
-	rm -rf $S/fireos-audio-algorithms
-	mv $S/fireos-audio-algorithms.new $S/fireos-audio-algorithms
-	sync
-	say "1. Fire OS's speaker coefficients kept in $S/fireos-audio-algorithms ($(ls $S/fireos-audio-algorithms | wc -l) files)"
+	if [ -n "$need_aa" ]; then
+		[ -e $S/fireos-audio-algorithms.new/AFE.cfg ] || {
+			rm -rf $S/fireos-audio-algorithms.new
+			die "no speaker coefficients in Fire OS's system (vendor/etc/audio-algorithms); nothing changed"
+		}
+		rm -rf $S/fireos-audio-algorithms
+		mv $S/fireos-audio-algorithms.new $S/fireos-audio-algorithms
+		sync
+		say "1. Fire OS's speaker coefficients kept in $S/fireos-audio-algorithms ($(ls $S/fireos-audio-algorithms | wc -l) files)"
+	else
+		say "1. Fire OS's speaker coefficients are already in the store"
+	fi
 fi
 
 # 2. The booted slot's boot image and loader into the other slot.
